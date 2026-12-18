@@ -1,0 +1,1 @@
+"""Single-bot Telegram worker."""

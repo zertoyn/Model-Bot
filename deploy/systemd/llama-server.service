@@ -1,0 +1,19 @@
+[Unit]
+Description=Local llama.cpp OpenAI-compatible inference server
+After=network.target
+
+[Service]
+Type=simple
+User=llama
+Group=llama
+WorkingDirectory=/opt/llama.cpp
+ExecStart=/opt/llama.cpp/llama-server --host 127.0.0.1 --port 9912 --model /opt/model-bot/models/model.gguf --ctx-size 8192
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

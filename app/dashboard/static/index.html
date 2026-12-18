@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Model Bot — панель управления</title>
+  <style>
+    :root {
+      font-family: Inter, "Segoe UI", sans-serif;
+      color: #e9edf5;
+      background: #0b1020;
+      font-synthesis: none;
+      --panel: #121a2c;
+      --panel2: #172238;
+      --line: #27344d;
+      --muted: #9aa8bf;
+      --accent: #70a5ff;
+      --green: #4bd3a0;
+      --red: #ff7185;
+      --yellow: #f2c56b;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; }
+    button, input, textarea, select { font: inherit; }
+    button {
+      cursor: pointer; color: #edf3ff; border: 1px solid #344565; background: #1b2942;
+      border-radius: 8px; padding: 9px 13px;
+    }
+    button:hover { border-color: var(--accent); background: #213352; }
+    button.primary { background: #316bd0; border-color: #4c87ee; }
+    button.danger { color: #ffc0c9; border-color: #784250; }
+    input, textarea, select {
+      width: 100%; color: #e9edf5; border: 1px solid #33425c; background: #0c1424;
+      border-radius: 7px; padding: 10px 11px; outline: none;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+    textarea { min-height: 110px; resize: vertical; }
+    label { color: #c4cee0; display: grid; gap: 7px; font-size: 13px; }
+    aside {
+      position: fixed; inset: 0 auto 0 0; width: 235px; padding: 24px 15px;
+      background: #10182a; border-right: 1px solid var(--line); display: flex; flex-direction: column;
+    }
+    .brand { display: flex; gap: 11px; align-items: center; padding: 3px 8px 26px; }
+    .brand-mark { width: 35px; height: 35px; border-radius: 11px; background: #326bc8; display:grid;place-items:center;font-weight:800; }
+    .brand strong { display:block; letter-spacing:.08em; }
+    .brand small { color:var(--muted); font-size:11px; }
+    nav { display:grid; gap:5px; }
+    nav button { text-align:left; border:0; background:transparent; color:#aab8cf; padding:11px 12px; }
+    nav button.active, nav button:hover { color:#fff; background:#1b2942; }
+    .sidebar-note { margin-top:auto; border-top:1px solid var(--line); padding:15px 8px 0; color:var(--muted); font-size:12px; line-height:1.55; }
+    main { width:calc(100% - 235px); margin-left:235px; padding:28px clamp(18px, 3vw, 46px) 50px; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:15px; margin:0 auto 24px; max-width:1420px; }
+    h1 { font-size:25px; margin:0 0 5px; }
+    h2 { font-size:18px; margin:0; }
+    h3 { font-size:15px; margin:0 0 14px; }
+    p { line-height:1.55; }
+    .subhead, .muted, .hint { color:var(--muted); }
+    .subhead { margin:0; font-size:13px; }
+    .wrap { max-width:1420px; margin:auto; }
+    .grid { display:grid; gap:15px; }
+    .cards { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:17px; }
+    .two { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .panel, .stat {
+      background:linear-gradient(145deg,#141e32,#11192a); border:1px solid var(--line);
+      border-radius:13px; padding:18px;
+    }
+    .stat { min-height:111px; }
+    .stat-label { color:var(--muted); font-size:12px; }
+    .stat-value { font-size:28px; font-weight:700; margin-top:12px; }
+    .stat-foot { color:var(--muted); font-size:11px; margin-top:4px; }
+    .section-head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; }
+    .service-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; }
+    .service { border:1px solid var(--line); background:#10182a; padding:12px; border-radius:9px; }
+    .service strong { display:block; margin-bottom:8px; font-size:13px; }
+    .badge { display:inline-flex; align-items:center; gap:6px; border-radius:99px; padding:4px 9px; font-size:11px; font-weight:650; }
+    .badge::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; }
+    .online { color:var(--green); background:#12362f; }
+    .offline { color:var(--red); background:#3a202a; }
+    .disabled { color:var(--muted); background:#242d3c; }
+    .warning { color:var(--yellow); background:#3a3020; }
+    .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .between { justify-content:space-between; }
+    .form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:13px; }
+    .form-grid .wide { grid-column:1/-1; }
+    .check { display:flex; align-items:center; gap:9px; min-height:40px; }
+    .check input { width:auto; accent-color:#568ff0; }
+    .check label { display:flex; align-items:center; }
+    .table-wrap { width:100%; overflow:auto; }
+    table { width:100%; border-collapse:collapse; font-size:12px; }
+    th { text-align:left; color:#9eabc1; font-weight:600; padding:10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+    td { padding:11px 10px; border-bottom:1px solid #202c41; vertical-align:top; }
+    .empty { color:var(--muted); padding:20px 4px; }
+    .item-card { background:#10182a; border:1px solid var(--line); border-radius:10px; padding:15px; margin-bottom:11px; }
+    .item-card p { margin:7px 0; }
+    .toolbar { display:flex; gap:9px; flex-wrap:wrap; }
+    .hint { font-size:12px; margin:6px 0 0; }
+    .notice { border-left:3px solid var(--accent); padding:10px 13px; color:#becbe0; background:#111c30; font-size:13px; margin:12px 0; }
+    .error { border-color:var(--red); color:#ffb6c0; }
+    .toast { position:fixed; right:22px; bottom:20px; z-index:5; max-width:420px; padding:13px 17px; background:#20304a; border:1px solid #456187; border-radius:9px; box-shadow:0 8px 30px #0008; }
+    .toast.bad { border-color:#a14d5e; background:#38212c; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; color:#c5d2e7; background:#0a1220; border-radius:7px; padding:12px; max-height:330px; overflow:auto; font:12px/1.5 "Cascadia Code",Consolas,monospace; }
+    details summary { cursor:pointer; color:#a9c5ff; }
+    .endpoint { margin-bottom:15px; }
+    .endpoint + .endpoint { border-top:1px solid var(--line); padding-top:18px; }
+    canvas { width:100%; height:230px; }
+    @media(max-width:1050px) {
+      .cards { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .service-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    }
+    @media(max-width:720px) {
+      body { display:block; }
+      aside { position:static; width:100%; height:auto; padding:12px; border-right:0; border-bottom:1px solid var(--line); }
+      .brand { padding:4px 7px 12px; }
+      nav { display:flex; overflow:auto; }
+      nav button { white-space:nowrap; }
+      .sidebar-note { display:none; }
+      main { width:100%; margin:0; padding:19px 13px 35px; }
+      header { align-items:flex-start; }
+      .cards,.two,.form-grid { grid-template-columns:1fr; }
+      .form-grid .wide { grid-column:auto; }
+      .service-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <div class="brand"><div class="brand-mark">M</div><div><strong>MODEL BOT</strong><small>Панель управления</small></div></div>
+    <nav id="nav">
+      <button class="active" data-page="overview">Обзор</button>
+      <button data-page="bots">Telegram-боты</button>
+      <button data-page="ai">ИИ и эндпоинты</button>
+      <button data-page="access">Доступ и ACL</button>
+      <button data-page="mcp">MCP и поиск</button>
+      <button data-page="jobs">Задачи и логи</button>
+    </nav>
+    <div class="sidebar-note">Защищённая локальная панель.<br>Не публикуйте её в интернет без HTTPS и ограничения доступа.</div>
+  </aside>
+  <main>
+    <header>
+      <div><h1 id="page-title">Обзор системы</h1><p class="subhead" id="page-subtitle">Состояние сервисов и общая статистика</p></div>
+      <div class="toolbar">
+        <button id="refresh">Обновить</button>
+        <button class="primary" id="restart-control">Перезапустить ботов</button>
+      </div>
+    </header>
+    <div class="wrap" id="content"><div class="panel">Загрузка панели…</div></div>
+  </main>
+  <div id="toast" class="toast" hidden></div>
+  <script>
+    const titles = {
+      overview: ["Обзор системы", "Состояние сервисов и общая статистика"],
+      bots: ["Telegram-боты", "Воркеры, промты и управление запуском"],
+      ai: ["ИИ и эндпоинты", "Подключение llama.cpp и других OpenAI-совместимых API"],
+      access: ["Доступ и ACL", "Разрешённые и заблокированные пользователи и чаты"],
+      mcp: ["MCP и поиск", "Подключённые инструменты и серверы"],
+      jobs: ["Задачи и логи", "История запросов, ошибки и журналы сервисов"]
+    };
+    const state = { page: "overview", config: null, overview: null };
+    const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({
+      "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+    }[char]));
+    const toast = (message, bad=false) => {
+      const el = document.getElementById("toast");
+      el.textContent = message;
+      el.className = "toast" + (bad ? " bad" : "");
+      el.hidden = false;
+      setTimeout(() => { el.hidden = true; }, 4500);
+    };
+    async function api(path, options={}) {
+      const method = options.method || "GET";
+      const headers = {...(options.headers || {})};
+      if (method !== "GET") headers["X-Model-Bot-Request"] = "dashboard";
+      if (options.body && typeof options.body !== "string") {
+        headers["Content-Type"] = "application/json";
+        options.body = JSON.stringify(options.body);
+      }
+      const response = await fetch(path, {...options, method, headers});
+      const text = await response.text();
+      let data;
+      try { data = text ? JSON.parse(text) : {}; } catch { data = {detail:text}; }
+      if (!response.ok) throw new Error(data.detail || `Ошибка HTTP ${response.status}`);
+      return data;
+    }
+    const badge = (online, label) => `<span class="badge ${online ? "online" : "offline"}">${esc(label || (online ? "Работает" : "Недоступен"))}</span>`;
+    const card = (label, value, foot="") => `<div class="stat"><div class="stat-label">${esc(label)}</div><div class="stat-value">${esc(value)}</div><div class="stat-foot">${esc(foot)}</div></div>`;
+    const button = (label, action, cls="") => `<button class="${cls}" data-action="${esc(action)}">${esc(label)}</button>`;
+    function setHeader() {
+      document.getElementById("page-title").textContent = titles[state.page][0];
+      document.getElementById("page-subtitle").textContent = titles[state.page][1];
+      document.querySelectorAll("#nav button").forEach(el => el.classList.toggle("active", el.dataset.page === state.page));
+    }
+    async function loadConfig() {
+      state.config = await api("/api/config");
+      return state.config;
+    }
+    async function render() {
+      setHeader();
+      const root = document.getElementById("content");
+      root.innerHTML = `<div class="panel">Загрузка данных…</div>`;
+      try {
+        if (state.page === "overview") await showOverview(root);
+        else if (state.page === "bots") await showBots(root);
+        else if (state.page === "ai") await showAI(root);
+        else if (state.page === "access") await showAccess(root);
+        else if (state.page === "mcp") await showMCP(root);
+        else await showJobs(root);
+      } catch (error) {
+        root.innerHTML = `<div class="panel error">Не удалось загрузить данные: ${esc(error.message)}</div>`;
+      }
+    }
+    async function showOverview(root) {
+      const data = await api("/api/overview");
+      state.overview = data;
+      const jobs = data.jobs.by_status || {};
+      const services = data.services;
+      const workerRows = data.workers.map(bot => `<tr>
+        <td><strong>${esc(bot.username ? "@"+bot.username : bot.bot_id)}</strong><div class="muted">${esc(bot.bot_id)}</div></td>
+        <td>${badge(bot.online, bot.online ? "Онлайн" : "Остановлен")}</td>
+        <td>${bot.enabled ? '<span class="badge online">Включён</span>' : '<span class="badge disabled">Выключен</span>'}</td>
+        <td>${button("Перезапустить","restart-worker:"+bot.bot_id)}</td></tr>`).join("");
+      root.innerHTML = `
+        <div class="grid cards">
+          ${card("Задач всего",data.jobs.total)}
+          ${card("В очереди",jobs.queued || 0,`Активных: ${jobs.running || 0}`)}
+          ${card("Ошибок за 24 часа",data.jobs.failed_24h)}
+          ${card("Версия конфигурации",data.config_version,`Очередь Broker: ${data.queue_size ?? "н/д"}`)}
+        </div>
+        <div class="panel">
+          <div class="section-head"><h2>Сервисы</h2><span class="muted">Обновлено: ${new Date(data.updated_at*1000).toLocaleTimeString()}</span></div>
+          <div class="service-grid">
+            <div class="service"><strong>Веб-панель</strong>${badge(true,"Работает")}</div>
+            <div class="service"><strong>Inference Broker</strong>${badge(services.broker.online, services.broker.online ? `HTTP ${services.broker.status_code}` : "Недоступен")}</div>
+            <div class="service"><strong>Telegram Control Bot</strong>${badge(services.control.online, services.control.online ? "Запущен" : "Остановлен")}</div>
+            <div class="service"><strong>llama.cpp</strong>${badge(services.llama.online, services.llama.online ? `HTTP ${services.llama.status_code}` : "Недоступен")}</div>
+          </div>
+          ${services.broker.details?.modules ? `<p class="hint">Модули Broker: ${Object.entries(services.broker.details.modules).map(([name,value])=>`${esc(name)} — ${esc(value)}`).join(" · ")}</p>` : ""}
+        </div>
+        <div class="grid two" style="margin-top:15px">
+          <div class="panel"><div class="section-head"><h2>Распределение задач</h2></div><canvas id="chart"></canvas></div>
+          <div class="panel"><div class="section-head"><h2>Рабочие Telegram-боты</h2><span class="muted">${data.workers.length} всего</span></div>
+            <div class="table-wrap"><table><thead><tr><th>Бот</th><th>Процесс</th><th>Настройка</th><th></th></tr></thead><tbody>${workerRows || '<tr><td colspan="4" class="empty">Рабочие боты ещё не добавлены</td></tr>'}</tbody></table></div>
+          </div>
+        </div>`;
+      drawChart(jobs);
+    }
+    function drawChart(jobs) {
+      const canvas = document.getElementById("chart");
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const scale = window.devicePixelRatio || 1;
+      canvas.width = rect.width * scale; canvas.height = rect.height * scale;
+      const ctx = canvas.getContext("2d"); ctx.scale(scale,scale);
+      const entries = [["Завершено",jobs.completed||0,"#4bd3a0"],["Ошибка",jobs.failed||0,"#ff7185"],["Очередь",jobs.queued||0,"#70a5ff"],["Выполняется",jobs.running||0,"#f2c56b"]];
+      const max = Math.max(1,...entries.map(x=>x[1]));
+      const row = 43, start = 16, barX = Math.min(115, rect.width*.32), barMax = Math.max(40,rect.width-barX-50);
+      ctx.font = "12px Segoe UI"; ctx.textBaseline = "middle";
+      entries.forEach((entry,index)=>{
+        const y=start+index*row;
+        ctx.fillStyle="#aab8cf"; ctx.fillText(entry[0],0,y+9);
+        ctx.fillStyle="#233049"; ctx.fillRect(barX,y,barMax,17);
+        ctx.fillStyle=entry[2]; ctx.fillRect(barX,y,Math.max(entry[1] ? 3 : 0,barMax*entry[1]/max),17);
+        ctx.fillStyle="#e9edf5"; ctx.fillText(String(entry[1]),barX+barMax+10,y+9);
+      });
+    }
+    async function showBots(root) {
+      const config = await loadConfig();
+      const workers = state.overview?.workers || (await api("/api/overview")).workers;
+      const rows = config.bots.map(bot => {
+        const process = workers.find(item=>item.bot_id===bot.bot_id);
+        return `<div class="item-card">
+          <div class="section-head"><div><h3>${esc(bot.username ? "@"+bot.username : "Telegram-бот")} <span class="muted">· ${esc(bot.bot_id)}</span></h3>${badge(process?.online, process?.online?"Процесс работает":"Процесс остановлен")}</div>
+            <div class="toolbar"><button data-action="restart-worker:${esc(bot.bot_id)}">Перезапустить</button><button class="${bot.enabled?"danger":"primary"}" data-action="bot-toggle:${esc(bot.bot_id)}:${!bot.enabled}">${bot.enabled?"Выключить":"Включить"}</button></div>
+          </div>
+          <div class="row" style="margin:10px 0">
+            <label style="flex:1;min-width:220px">Заменить токен<input id="token-${esc(bot.bot_id)}" type="password" autocomplete="new-password" placeholder="Токен проверяется через Telegram и не отображается"></label>
+            ${button("Проверить и заменить токен","save-token:"+bot.bot_id,"primary")}
+          </div>
+          <label>Системный промт<textarea id="prompt-${esc(bot.bot_id)}" maxlength="3500" placeholder="Например: отвечай кратко и по-русски">${esc(bot.system_prompt)}</textarea></label>
+          <p class="hint">Токен хранится зашифрованным. Интерфейс его не показывает.</p>
+          <div class="row" style="margin-top:11px">${button("Сохранить промт","save-prompt:"+bot.bot_id,"primary")}</div>
+        </div>`;
+      }).join("");
+      root.innerHTML = `<div class="notice">Изменения промта применяются без перезапуска. Включение или отключение бота перезапускает Control Bot и все его воркеры.</div>
+        ${rows || '<div class="panel empty">Ботов пока нет. Добавьте рабочего бота через Control Bot.</div>'}`;
+    }
+    async function showAI(root) {
+      const config = await loadConfig();
+      const endpoints = config.endpoints.map(endpoint => `
+        <div class="endpoint" data-slot="${esc(endpoint.slot)}">
+          <div class="section-head"><h3>${esc(endpoint.slot)}</h3>${endpoint.enabled?'<span class="badge online">Включён</span>':'<span class="badge disabled">Выключен</span>'}</div>
+          <div class="form-grid">
+            <label>Хост (без порта)<input name="host" value="${esc(endpoint.base_url ? new URL(endpoint.base_url).hostname : "127.0.0.1")}" placeholder="127.0.0.1"></label>
+            <label>Порт<input name="port" type="number" min="1" max="65535" value="${esc(endpoint.base_url ? new URL(endpoint.base_url).port : "9912")}"></label>
+            <label>Путь API<input name="base_path" value="${esc(endpoint.base_url ? new URL(endpoint.base_url).pathname.replace(/\/$/,"") : "/v1")}"></label>
+            <label>Название модели<input name="model_name" value="${esc(endpoint.model_name)}"></label>
+            <label>API-ключ<input name="api_key" type="password" autocomplete="new-password" placeholder="${endpoint.has_api_key?"Оставьте пустым, чтобы не менять": "Не задан"}"></label>
+            <label>Таймаут, секунд<input name="timeout_sec" type="number" min="1" max="600" value="${esc(endpoint.timeout_sec)}"></label>
+            <label>Повторные попытки<input name="max_retries" type="number" min="0" max="5" value="${esc(endpoint.max_retries)}"></label>
+            <div class="check"><input name="enabled" type="checkbox" ${endpoint.enabled?"checked":""}><label>Эндпоинт включён</label></div>
+            <div class="check"><input name="allow_fallback" type="checkbox" ${endpoint.allow_fallback?"checked":""}><label>Разрешить fallback</label></div>
+          </div>
+          <div class="toolbar" style="margin-top:13px">${button("Проверить и сохранить","save-endpoint:"+endpoint.slot,"primary")}${button("Сохранить без проверки","save-endpoint-offline:"+endpoint.slot)}</div>
+        </div>`).join("");
+      const modules = config.modules.map(module=>`<div class="item-card" data-module="${esc(module.module)}">
+        <div class="section-head"><h3>${esc(module.module)}</h3>${module.enabled?'<span class="badge online">Включён</span>':'<span class="badge disabled">Выключен</span>'}</div>
+        <div class="form-grid">
+          <label>HTTP(S) endpoint<input name="endpoint" value="${esc(module.endpoint)}" placeholder="http://127.0.0.1:9000"></label>
+          <label>API-ключ<input name="api_key" type="password" autocomplete="new-password" placeholder="${module.has_api_key?"Оставьте пустым, чтобы не менять":"Не задан"}"></label>
+          <label class="wide">Дополнительная конфигурация (JSON)<textarea name="config">${esc(JSON.stringify(module.config||{},null,2))}</textarea></label>
+          <div class="check"><input name="enabled" type="checkbox" ${module.enabled?"checked":""}><label>Модуль включён</label></div>
+        </div>
+        <div class="toolbar" style="margin-top:12px">${button("Сохранить модуль","save-module:"+module.module,"primary")}</div>
+      </div>`).join("");
+      root.innerHTML = `<div class="panel">
+          <div class="section-head"><h2>ИИ-эндпоинты</h2><span class="muted">Версия конфигурации ${config.config_version}</span></div>
+          <p class="hint">Ключ не отображается. Оставьте поле API-ключа пустым, чтобы сохранить текущий ключ. Для локального llama.cpp обычно используется host 127.0.0.1, порт 9912, путь /v1.</p>
+          ${endpoints || '<div class="empty">Эндпоинты ещё не созданы. Добавьте их через Control Bot.</div>'}
+        </div>
+        <div class="panel" style="margin-top:15px"><div class="section-head"><h2>Управление сервисами</h2></div>
+          <p class="muted">Перезапуск Control Bot запускает его заново вместе с рабочими ботами. Перезапуск Broker кратковременно остановит обработку очереди.</p>
+          <div class="toolbar">${button("Перезапустить Control Bot и воркеры","restart-control","primary")}${button("Перезапустить Broker","restart-broker","danger")}</div>
+        </div>`;
+      root.innerHTML += `<div class="panel" style="margin-top:15px">
+        <div class="section-head"><h2>Дополнительные модули</h2><span class="muted">STT · TTS · Media · Image · Memory</span></div>
+        <p class="hint">Каждый модуль подключается через отдельный HTTP(S) адаптер. Ключ скрыт; пустое поле сохраняет текущий.</p>
+        ${modules || '<div class="empty">Список модулей пока пуст.</div>'}
+      </div>`;
+    }
+    async function showAccess(root) {
+      const config = await loadConfig();
+      const names = {allowed_users:"Разрешённые пользователи",blocked_users:"Заблокированные пользователи",allowed_chats:"Разрешённые чаты",trusted_groups:"Доверенные группы"};
+      const sections = Object.entries(config.acl).map(([type,items]) => `<div class="panel">
+        <div class="section-head"><h3>${esc(names[type]||type)}</h3><span class="muted">${items.length}</span></div>
+        ${items.length ? `<div class="table-wrap"><table><thead><tr>${Object.keys(items[0]).map(key=>`<th>${esc(key)}</th>`).join("")}<th>Действие</th></tr></thead><tbody>
+          ${items.map(item=>`<tr>${Object.entries(item).map(([key,value])=>`<td>${esc(value)}</td>`).join("")}<td>${type==="trusted_groups"?button("Удалить",`trusted-delete:${item.chat_id}`,"danger"):button("Удалить",`acl-delete:${type}:${item.user_id ?? item.chat_id}`,"danger")}</td></tr>`).join("")}
+        </tbody></table></div>`:'<div class="empty">Записей нет</div>'}</div>`).join("");
+      const admins = config.admins.map(item=>`<tr>${Object.entries(item).map(([key,value])=>`<td>${esc(value)}</td>`).join("")}</tr>`).join("");
+      const groupMembers = config.group_members.map(item=>`<tr><td>${esc(item.group_chat_id)}</td><td>${esc(item.user_id)}</td><td>${esc(item.full_name)}</td><td>${esc(item.username)}</td><td>${esc(item.role)} / ${esc(item.status)}</td><td>${esc(item.updated_at)}</td></tr>`).join("");
+      const audit = config.acl_audit.map(item=>`<tr><td>${esc(item.created_at)}</td><td>${esc(item.user_id)}</td><td>${esc(item.chat_id)}</td><td>${esc(item.decision)}</td><td>${esc(item.reason)}</td></tr>`).join("");
+      root.innerHTML = `<div class="panel">
+          <div class="section-head"><h2>Добавить правило доступа</h2></div>
+          <div class="form-grid">
+            <label>Тип правила<select id="acl-type"><option value="allowed_users">Разрешить пользователя</option><option value="blocked_users">Заблокировать пользователя</option><option value="allowed_chats">Разрешить чат</option></select></label>
+            <label>Числовой Telegram ID<input id="acl-id" inputmode="numeric" placeholder="Например, 123456789"></label>
+          </div><div class="toolbar" style="margin-top:12px">${button("Добавить правило","acl-add","primary")}</div>
+          <p class="hint">Блокировка пользователя имеет приоритет над любым разрешением. Настройки trusted groups редактируются в Control Bot.</p>
+        </div>
+        <div class="panel" style="margin-top:15px">
+          <div class="section-head"><h2>Доверенная группа</h2></div>
+          <div class="form-grid">
+            <label>Chat ID<input id="group-chat-id" inputmode="numeric" placeholder="-1001234567890"></label>
+            <label>Минимальная роль<select id="group-min-role"><option value="member">Участник</option><option value="admin">Администратор</option><option value="creator">Создатель</option></select></label>
+            <label>Синхронизация, секунд<input id="group-sync" type="number" min="60" max="86400" value="3600"></label>
+            <div class="check"><input id="group-allow-dm" type="checkbox"><label>Разрешить личные сообщения участникам</label></div>
+          </div><div class="toolbar" style="margin-top:12px">${button("Сохранить группу","group-add","primary")}</div>
+        </div>
+        <div class="grid two" style="margin-top:15px">${sections}</div>
+        <div class="panel" style="margin-top:15px"><div class="section-head"><h2>Кэш участников групп</h2><span class="muted">${config.group_members.length} записей</span></div>
+          <div class="table-wrap"><table><thead><tr><th>Группа</th><th>User ID</th><th>Имя</th><th>Username</th><th>Роль / статус</th><th>Обновлено</th></tr></thead><tbody>${groupMembers||'<tr><td colspan="6" class="empty">Кэш участников пока пуст</td></tr>'}</tbody></table></div>
+        </div>
+        <div class="panel" style="margin-top:15px"><div class="section-head"><h2>Администраторы</h2></div>
+          <p class="hint">Текущие роли и права доступны для просмотра. Изменять список администраторов можно через Control Bot.</p>
+          <div class="table-wrap"><table><thead><tr>${config.admins[0]?Object.keys(config.admins[0]).map(key=>`<th>${esc(key)}</th>`).join(""):'<th>Нет записей</th>'}</tr></thead><tbody>${admins}</tbody></table></div>
+        </div>`;
+      root.innerHTML += `<div class="panel" style="margin-top:15px"><div class="section-head"><h2>Журнал решений ACL</h2><span class="muted">Последние 100</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Время</th><th>User ID</th><th>Chat ID</th><th>Решение</th><th>Причина</th></tr></thead><tbody>${audit||'<tr><td colspan="5" class="empty">Записей нет</td></tr>'}</tbody></table></div>
+      </div>`;
+    }
+    async function showMCP(root) {
+      const config = await loadConfig();
+      const servers = config.mcp_servers.map(server=>`<div class="item-card">
+        <div class="section-head"><div><h3>${esc(server.name)} <span class="muted">· ${esc(server.server_id)}</span></h3><span class="muted">${esc(server.transport)}${server.endpoint?" · "+esc(server.endpoint):""}</span></div>
+          <div class="toolbar"><button data-action="mcp-scan:${esc(server.server_id)}">Пересканировать tools/list</button><button class="${server.enabled?"danger":"primary"}" data-action="mcp-toggle:${esc(server.server_id)}:${!server.enabled}">${server.enabled?"Выключить":"Включить"}</button></div></div>
+        <p>${server.enabled?'<span class="badge online">Включён</span>':'<span class="badge disabled">Выключен</span>'} <span class="muted">Команда настроена: ${server.command_configured?"да":"нет"}</span></p>
+        <details><summary>Инструменты (${(server.tools||[]).length}) и разрешения</summary>
+          <pre>${esc(JSON.stringify({tools:server.tools,permissions:server.permissions},null,2))}</pre></details>
+        ${server.permissions.map(permission=>`<div class="item-card" data-permission-server="${esc(server.server_id)}" data-permission-bot="${esc(permission.bot_id)}">
+          <div class="section-head"><strong>Права бота ${esc(permission.bot_id)}</strong><button data-action="save-permission:${esc(server.server_id)}:${esc(permission.bot_id)}">Сохранить права</button></div>
+          <div class="form-grid"><label>Allowlist (JSON-массив)<textarea name="allowlist">${esc(JSON.stringify(permission.allowlist,null,2))}</textarea></label>
+          <label>Denylist (JSON-массив)<textarea name="denylist">${esc(JSON.stringify(permission.denylist,null,2))}</textarea></label></div>
+        </div>`).join("")}
+        <div class="item-card" data-mcp-form="${esc(server.server_id)}">
+          <div class="form-grid">
+            <label>Имя<input name="name" value="${esc(server.name)}"></label>
+            <label>Транспорт<select name="transport"><option value="stdio" ${server.transport==="stdio"?"selected":""}>stdio</option><option value="sse" ${server.transport==="sse"?"selected":""}>sse</option><option value="streamable_http" ${server.transport==="streamable_http"?"selected":""}>streamable_http</option></select></label>
+            <label>HTTP endpoint<input name="endpoint" value="${esc(server.endpoint)}" placeholder="https://host/mcp"></label>
+            <label>Команда stdio<input name="command" placeholder="${server.command_configured?"Пустое поле оставляет команду без изменений":"Например: duckduckgo-mcp-server"}"></label>
+            <label>Environment (JSON)<textarea name="env" placeholder="{}; пустое поле оставляет значения без изменений"></textarea></label>
+            <label>HTTP headers (JSON)<textarea name="headers" placeholder="{}; пустое поле оставляет значения без изменений"></textarea></label>
+            <label>Таймаут, секунд<input name="timeout_sec" type="number" min="1" max="600" value="${esc(server.timeout_sec)}"></label>
+            <label>Максимум символов вывода<input name="max_output_chars" type="number" min="1" max="100000" value="${esc(server.max_output_chars)}"></label>
+            <div class="check"><input name="enabled" type="checkbox" ${server.enabled?"checked":""}><label>Сервер включён</label></div>
+          </div>
+          <div class="toolbar" style="margin-top:12px">${button("Сохранить MCP-сервер","save-mcp:"+server.server_id,"primary")}<label class="check"><input name="clear_env" type="checkbox">Очистить сохранённые env</label><label class="check"><input name="clear_headers" type="checkbox">Очистить сохранённые headers</label></div>
+        </div>
+      </div>`).join("");
+      const search = config.mcp_search;
+      root.innerHTML = `<div class="panel">
+          <div class="section-head"><h2>Поиск в интернете</h2>${search? (search.enabled?'<span class="badge online">Включён</span>':'<span class="badge disabled">Выключен</span>'):""}</div>
+          <div class="form-grid">
+            <label>Провайдер<select id="search-engine">${["duckduckgo","searxng","tavily","brave","custom_http"].map(x=>`<option value="${x}" ${search?.engine===x?"selected":""}>${x}</option>`).join("")}</select></label>
+            <label>Base URL<input id="search-base" value="${esc(search?.base_url||"")}" placeholder="https://searx.example"></label>
+            <label>Endpoint<input id="search-endpoint" value="${esc(search?.endpoint||"")}" placeholder="https://provider/search"></label>
+            <label>API-ключ<input id="search-key" type="password" autocomplete="new-password" placeholder="${search?.has_api_key?"Оставьте пустым, чтобы не менять":"Не задан"}"></label>
+            <label>Максимум результатов<input id="search-max" type="number" min="1" max="20" value="${esc(search?.max_results||5)}"></label>
+            <label>Язык<input id="search-language" value="${esc(search?.language||"ru")}"></label>
+            <label>TTL кэша, секунд<input id="search-cache" type="number" min="0" max="86400" value="${esc(search?.cache_ttl_sec??300)}"></label>
+            <label>Разрешённые домены<input id="search-allowed" value="${esc((search?.allowed_domains||[]).join(", "))}" placeholder="example.com, docs.example.com"></label>
+            <label>Запрещённые домены<input id="search-blocked" value="${esc((search?.blocked_domains||[]).join(", "))}"></label>
+            <div class="check"><input id="search-safe" type="checkbox" ${search?.safe_search!==false?"checked":""}><label>Безопасный поиск</label></div>
+            <div class="check"><input id="search-enabled" type="checkbox" ${search?.enabled?"checked":""}><label>Поисковый адаптер включён</label></div>
+          </div><div class="toolbar" style="margin-top:12px">${button("Сохранить поиск","save-search","primary")}</div>
+          <p class="hint">Ключ хранится зашифрованно. Пустое поле API-ключа сохраняет существующее значение. Команда /search использует этот адаптер первым, а при пустой выдаче — DuckDuckGo MCP. Для SearXNG нужен сервер с разрешённым JSON API /search?format=json; публичные узлы часто блокируют автоматические запросы.</p>
+        </div>
+        <div class="panel" style="margin-top:15px"><div class="section-head"><h2>MCP-серверы</h2><span class="muted">${config.mcp_servers.length} настроено</span></div>
+          <p class="hint">Сохранённые env и headers не возвращаются браузеру. Их можно заменить или явно очистить.</p>
+          ${servers || '<div class="empty">MCP-серверы не настроены.</div>'}
+          <div class="item-card" data-mcp-form="new">
+            <h3>Добавить сервер</h3><div class="form-grid">
+              <label>ID (латиница, цифры, . _ -)<input name="server_id" placeholder="my-search"></label>
+              <label>Имя<input name="name" placeholder="Мой MCP сервер"></label>
+              <label>Транспорт<select name="transport"><option value="stdio">stdio</option><option value="sse">sse</option><option value="streamable_http">streamable_http</option></select></label>
+              <label>HTTP endpoint<input name="endpoint" placeholder="https://host/mcp"></label>
+              <label>Команда stdio<input name="command" placeholder="Команда запуска"></label>
+              <label>Environment (JSON)<textarea name="env" placeholder="{}"></textarea></label>
+              <label>HTTP headers (JSON)<textarea name="headers" placeholder="{}"></textarea></label>
+              <label>Таймаут, секунд<input name="timeout_sec" type="number" min="1" max="600" value="15"></label>
+              <label>Максимум символов вывода<input name="max_output_chars" type="number" min="1" max="100000" value="12000"></label>
+              <div class="check"><input name="enabled" type="checkbox" checked><label>Сервер включён</label></div>
+            </div><div class="toolbar" style="margin-top:12px">${button("Добавить MCP-сервер","save-mcp:new","primary")}</div>
+          </div>
+        </div>`;
+    }
+    async function showJobs(root) {
+      const data = await api("/api/jobs?limit=100");
+      const items = data.items.map(job=>`<tr>
+        <td><code>${esc(job.job_id)}</code><div class="muted">${esc(job.created_at)}</div></td>
+        <td>${esc(job.bot_id)}<div class="muted">user ${esc(job.user_id)} · chat ${esc(job.chat_id)}</div></td>
+        <td>${esc(job.stage)}<div class="muted">${esc(job.priority)} · hops ${esc(job.hop_count)}</div></td>
+        <td><span class="badge ${job.status==="completed"?"online":job.status==="failed"?"offline":"warning"}">${esc(job.status)}</span></td>
+        <td>${job.error_text?`<span class="error">${esc(job.error_text)}</span>`:"—"}
+          ${job.payload?`<details><summary>Запрос и результат</summary><pre>${esc(job.payload)}\n\n${esc(job.result||"")}</pre></details>`:""}
+        </td></tr>`).join("");
+      root.innerHTML = `<div class="panel">
+        <div class="section-head"><h2>Последние задачи</h2><span class="muted">Показано до 100</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Job ID</th><th>Бот / пользователь</th><th>Этап</th><th>Статус</th><th>Ошибка / подробности</th></tr></thead><tbody>${items||'<tr><td colspan="5" class="empty">Задач пока нет</td></tr>'}</tbody></table></div>
+        </div>
+        <div class="panel" style="margin-top:15px">
+          <div class="section-head"><h2>Журналы</h2></div>
+          <div class="form-grid">
+            <label>Сервис<select id="log-component"><option value="control">Control Bot</option><option value="broker">Broker</option><option value="worker">Worker</option></select></label>
+            <label>ID воркера (для worker)<input id="log-bot-id" inputmode="numeric" placeholder="Telegram bot ID"></label>
+          </div>
+          <div class="toolbar" style="margin:12px 0">${button("Загрузить последние строки","load-logs")}</div>
+          <pre id="log-output" class="muted">Выберите сервис и нажмите «Загрузить последние строки».</pre>
+        </div>`;
+    }
+    async function perform(action, element) {
+      try {
+        let result;
+        if (action.startsWith("save-prompt:")) {
+          const id=action.split(":")[1];
+          result=await api(`/api/bots/${encodeURIComponent(id)}/prompt`,{method:"POST",body:{system_prompt:document.getElementById(`prompt-${id}`).value}});
+          toast(`Промт сохранён. Версия конфигурации ${result.config_version}.`);
+        } else if (action.startsWith("save-token:")) {
+          const id=action.split(":")[1];
+          const token=document.getElementById(`token-${id}`).value.trim();
+          if(!token) throw new Error("Введите новый Telegram-токен.");
+          if(!confirm("Проверить токен через Telegram, сохранить его зашифрованным и перезапустить воркер?")) return;
+          result=await api(`/api/bots/${encodeURIComponent(id)}/token`,{method:"POST",body:{token}});
+          toast("Токен проверен и сохранён. Воркер применит его при следующем запуске.");
+        } else if (action.startsWith("bot-toggle:")) {
+          const [,id,enabled]=action.split(":");
+          if(!confirm(enabled==="true"?"Включить бота и перезапустить процессы?":"Отключить бота и перезапустить процессы?")) return;
+          result=await api(`/api/bots/${encodeURIComponent(id)}/enabled`,{method:"POST",body:{enabled:enabled==="true"}});
+          toast("Настройка изменена; процессы перезапущены.");
+        } else if (action.startsWith("restart-worker:")) {
+          const id=action.split(":")[1];
+          result=await api(`/api/bots/${encodeURIComponent(id)}/restart`,{method:"POST"});
+          toast("Воркер остановлен; Control Bot запустит его повторно.");
+        } else if (action.startsWith("save-endpoint")) {
+          const [kind,slot]=action.split(":");
+          const form=document.querySelector(`[data-slot="${CSS.escape(slot)}"]`);
+          const value=name=>form.querySelector(`[name="${name}"]`);
+          const body={
+            host:value("host").value.trim(),port:Number(value("port").value),base_path:value("base_path").value.trim(),
+            model_name:value("model_name").value.trim(),api_key:value("api_key").value,
+            timeout_sec:Number(value("timeout_sec").value),max_retries:Number(value("max_retries").value),
+            enabled:value("enabled").checked,allow_fallback:value("allow_fallback").checked
+          };
+          result=await api(`/api/endpoints/${encodeURIComponent(slot)}?test_connection=${kind==="save-endpoint"}`,{method:"PUT",body});
+          toast(`Эндпоинт ${slot} сохранён. Версия конфигурации ${result.config_version}.`);
+        } else if (action==="acl-add") {
+          const type=document.getElementById("acl-type").value, id=document.getElementById("acl-id").value.trim();
+          result=await api("/api/acl",{method:"PUT",body:{entry_type:type,entry_id:id}});
+          toast(`Правило добавлено. Версия конфигурации ${result.config_version}.`);
+        } else if (action.startsWith("acl-delete:")) {
+          const [,type,id]=action.split(":");
+          if(!confirm(`Удалить правило ${id}?`)) return;
+          result=await api(`/api/acl/${type}/${encodeURIComponent(id)}`,{method:"DELETE"});
+          toast("Правило доступа удалено.");
+        } else if (action.startsWith("trusted-delete:")) {
+          const id=action.split(":")[1];
+          if(!confirm(`Удалить доверенную группу ${id}?`)) return;
+          await api(`/api/trusted-groups/${encodeURIComponent(id)}`,{method:"DELETE"});
+          toast("Доверенная группа удалена.");
+        } else if (action==="group-add") {
+          const chat_id=Number(document.getElementById("group-chat-id").value);
+          if(!Number.isSafeInteger(chat_id)||!chat_id) throw new Error("Укажите числовой Chat ID.");
+          await api("/api/trusted-groups",{method:"PUT",body:{
+            chat_id,min_role:document.getElementById("group-min-role").value,
+            allow_dm:document.getElementById("group-allow-dm").checked,
+            sync_interval_sec:Number(document.getElementById("group-sync").value)
+          }});
+          toast("Параметры доверенной группы сохранены.");
+        } else if (action.startsWith("save-mcp:")) {
+          const id=action.split(":")[1];
+          const form=document.querySelector(`[data-mcp-form="${CSS.escape(id)}"]`);
+          const value=name=>form.querySelector(`[name="${name}"]`);
+          const parseObject=(text,name)=>{try{return text.trim()?JSON.parse(text):{};}catch{throw new Error(`${name}: ожидается корректный JSON-объект.`);}};
+          const body={
+            server_id:id==="new"?value("server_id").value.trim():id,
+            name:value("name").value.trim(),transport:value("transport").value,
+            endpoint:value("endpoint").value.trim(),command:value("command").value.trim(),
+            env:parseObject(value("env").value,"Environment"),
+            headers:parseObject(value("headers").value,"Headers"),
+            timeout_sec:Number(value("timeout_sec").value),max_output_chars:Number(value("max_output_chars").value),
+            enabled:value("enabled").checked,
+            clear_env:!!form.querySelector('[name="clear_env"]')?.checked,
+            clear_headers:!!form.querySelector('[name="clear_headers"]')?.checked
+          };
+          if(!body.server_id||!body.name) throw new Error("Укажите ID и имя MCP-сервера.");
+          await api(`/api/mcp/${encodeURIComponent(body.server_id)}`,{method:"PUT",body});
+          toast("Настройки MCP-сервера сохранены.");
+        } else if (action==="save-search") {
+          const list=id=>document.getElementById(id).value.split(",").map(x=>x.trim()).filter(Boolean);
+          await api("/api/mcp-search",{method:"PUT",body:{
+            engine:document.getElementById("search-engine").value,
+            base_url:document.getElementById("search-base").value.trim(),
+            endpoint:document.getElementById("search-endpoint").value.trim(),
+            api_key:document.getElementById("search-key").value,
+            max_results:Number(document.getElementById("search-max").value),
+            language:document.getElementById("search-language").value.trim(),
+            safe_search:document.getElementById("search-safe").checked,
+            allowed_domains:list("search-allowed"),blocked_domains:list("search-blocked"),
+            cache_ttl_sec:Number(document.getElementById("search-cache").value),
+            enabled:document.getElementById("search-enabled").checked
+          }});
+          toast("Настройки поисковика сохранены.");
+        } else if (action.startsWith("save-module:")) {
+          const id=action.split(":")[1];
+          const form=document.querySelector(`[data-module="${CSS.escape(id)}"]`);
+          let config;
+          try{config=JSON.parse(form.querySelector('[name="config"]').value||"{}");}
+          catch{throw new Error("Конфигурация модуля должна быть корректным JSON-объектом.");}
+          await api(`/api/modules/${encodeURIComponent(id)}`,{method:"PUT",body:{
+            endpoint:form.querySelector('[name="endpoint"]').value.trim(),
+            api_key:form.querySelector('[name="api_key"]').value,
+            enabled:form.querySelector('[name="enabled"]').checked,config
+          }});
+          toast(`Модуль ${id} сохранён.`);
+        } else if (action.startsWith("save-permission:")) {
+          const [,server,bot]=action.split(":");
+          const form=document.querySelector(`[data-permission-server="${CSS.escape(server)}"][data-permission-bot="${CSS.escape(bot)}"]`);
+          let allowlist,denylist;
+          try{allowlist=JSON.parse(form.querySelector('[name="allowlist"]').value);denylist=JSON.parse(form.querySelector('[name="denylist"]').value);}
+          catch{throw new Error("Allowlist и denylist должны быть JSON-массивами.");}
+          if(!Array.isArray(allowlist)||!Array.isArray(denylist)) throw new Error("Allowlist и denylist должны быть JSON-массивами.");
+          await api(`/api/mcp/${encodeURIComponent(server)}/permissions/${encodeURIComponent(bot)}`,{method:"PUT",body:{allowlist,denylist}});
+          toast("Права MCP-инструментов сохранены.");
+        } else if (action.startsWith("mcp-toggle:")) {
+          const [,id,enabled]=action.split(":");
+          result=await api(`/api/mcp/${encodeURIComponent(id)}/enabled`,{method:"POST",body:{enabled:enabled==="true"}});
+          toast("Состояние MCP-сервера изменено.");
+        } else if (action.startsWith("mcp-scan:")) {
+          const id=action.split(":")[1];
+          result=await api(`/api/mcp/${encodeURIComponent(id)}/scan`,{method:"POST"});
+          toast("Список MCP-инструментов обновлён.");
+        } else if (action==="restart-control" || action==="restart-broker") {
+          const label=action==="restart-control"?"Control Bot и все воркеры":"Inference Broker";
+          if(!confirm(`Перезапустить ${label}?`)) return;
+          result=await api(`/api/actions/${action}`,{method:"POST"});
+          toast(result.message || "Команда перезапуска выполнена.");
+        } else if (action==="load-logs") {
+          const component=document.getElementById("log-component").value;
+          const botId=document.getElementById("log-bot-id").value.trim();
+          const query=new URLSearchParams({component,lines:"150"});
+          if(botId) query.set("bot_id",botId);
+          result=await api(`/api/logs?${query}`);
+          document.getElementById("log-output").textContent=result.available?result.lines.join("\n"):"Файл журнала пока отсутствует.";
+          return;
+        }
+        await render();
+      } catch(error) {
+        toast(error.message,true);
+      }
+    }
+    document.getElementById("nav").addEventListener("click",event=>{
+      const button=event.target.closest("[data-page]");
+      if(button){state.page=button.dataset.page;render();}
+    });
+    document.getElementById("content").addEventListener("click",event=>{
+      const action=event.target.closest("[data-action]")?.dataset.action;
+      if(action) perform(action,event.target);
+    });
+    document.getElementById("refresh").addEventListener("click",()=>render());
+    document.getElementById("restart-control").addEventListener("click",()=>perform("restart-control"));
+    window.addEventListener("resize",()=>{if(state.page==="overview"&&state.overview)drawChart(state.overview.jobs.by_status||{});});
+    render();
+  </script>
+</body>
+</html>
