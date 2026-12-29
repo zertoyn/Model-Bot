@@ -1,9 +1,85 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 from dataclasses import dataclass
 
 ROLE_LEVEL = {"member": 1, "admin": 2, "creator": 3}
+STATUS_MAX_ROLE = {
+    "member": "member",
+    "administrator": "admin",
+    "creator": "creator",
+    "restricted": "member",
+    "left": "member",
+    "kicked": "member",
+    "unknown": "member",
+}
+DEFAULT_ROLE_MAPPING = dict(STATUS_MAX_ROLE)
+DEFAULT_ROLE_SETTINGS = {
+    "enabled": True,
+    "default_role": "member",
+    "unknown_status_fallback": "member",
+}
+
+
+def validate_role_mapping(value: dict[str, str]) -> dict[str, str]:
+    required = set(STATUS_MAX_ROLE) - {"unknown"}
+    if not required.issubset(value) or set(value) - set(STATUS_MAX_ROLE):
+        raise ValueError("Role mapping must define known Telegram statuses only")
+    for status, role in value.items():
+        if role not in ROLE_LEVEL:
+            raise ValueError(f"Unsupported role for Telegram status '{status}'")
+        if ROLE_LEVEL[role] > ROLE_LEVEL[STATUS_MAX_ROLE[status]]:
+            raise ValueError(f"Role mapping cannot escalate Telegram status '{status}'")
+    return dict(value)
+
+
+def validate_role_settings(value: dict[str, object]) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("Group role settings must be an object")
+    enabled = value.get("enabled", True)
+    default_role = value.get("default_role", "member")
+    fallback = value.get("unknown_status_fallback", "member")
+    if not isinstance(enabled, bool):
+        raise ValueError("Group role mapping enabled must be a boolean")
+    if default_role != "member" or fallback != "member":
+        raise ValueError("Default and unknown-status fallback roles must remain member")
+    return {
+        "enabled": enabled,
+        "default_role": "member",
+        "unknown_status_fallback": "member",
+    }
+
+
+def role_for_status(db: sqlite3.Connection, status: str) -> str:
+    mapping = DEFAULT_ROLE_MAPPING
+    settings = DEFAULT_ROLE_SETTINGS
+    row = db.execute(
+        "SELECT value FROM system_meta WHERE key='group_role_mapping'"
+    ).fetchone()
+    if row:
+        try:
+            stored = json.loads(row["value"])
+            if isinstance(stored, dict):
+                mapping = validate_role_mapping(stored)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            mapping = DEFAULT_ROLE_MAPPING
+    settings_row = db.execute(
+        "SELECT value FROM system_meta WHERE key='group_role_settings'"
+    ).fetchone()
+    if settings_row:
+        try:
+            stored_settings = json.loads(settings_row["value"])
+            if isinstance(stored_settings, dict):
+                settings = validate_role_settings(stored_settings)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            settings = DEFAULT_ROLE_SETTINGS
+    if not settings["enabled"]:
+        mapping = DEFAULT_ROLE_MAPPING
+    return mapping.get(
+        status,
+        str(settings["unknown_status_fallback"] or settings["default_role"]),
+    )
 
 
 @dataclass(frozen=True)
@@ -88,13 +164,10 @@ class ACLEngine:
     ) -> None:
         if role not in ROLE_LEVEL:
             raise ValueError(f"Unknown member role: {role}")
-        expected_role = (
-            "creator" if status == "creator"
-            else "admin" if status == "administrator"
-            else "member"
-        )
-        if role != expected_role:
-            raise ValueError(f"Role '{role}' does not match membership status '{status}'")
+        if status not in STATUS_MAX_ROLE:
+            raise ValueError(f"Unknown Telegram membership status: {status}")
+        if ROLE_LEVEL[role] > ROLE_LEVEL[STATUS_MAX_ROLE[status]]:
+            raise ValueError(f"Role '{role}' exceeds Telegram membership status '{status}'")
         self.db.execute(
             """INSERT INTO group_members_cache
             (group_chat_id,user_id,username,full_name,role,status,updated_at)

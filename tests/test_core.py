@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import time
@@ -9,9 +10,16 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
-from app.acl.engine import ACLEngine
+from app.acl.engine import (
+    ACLEngine,
+    DEFAULT_ROLE_MAPPING,
+    role_for_status,
+    validate_role_mapping,
+)
 from app.artifacts import ArtifactStore
+from app.busting.config import BustingConfig, BustingProfile
 from app.broker.runtime import BrokerRuntime, UNAVAILABLE
+from app.broker import main as broker_main
 from app.broker import runtime as runtime_module
 from app.broker.main import create_app
 from app.config import Settings
@@ -75,8 +83,14 @@ def test_migration_adds_per_bot_prompt_to_existing_database(tmp_path):
     ).fetchone()[0]
 
     assert "system_prompt" in columns
+    assert {
+        "status_chat_id",
+        "startup_message",
+        "shutdown_message",
+        "reply_to_message",
+    } <= columns
     assert prompt == ""
-    assert version >= 6
+    assert version >= 7
     server = database.execute(
         "SELECT transport,command,enabled FROM mcp_servers WHERE server_id='duckduckgo'"
     ).fetchone()
@@ -146,6 +160,286 @@ def test_acl_priority_and_trusted_group(tmp_path):
     database.close()
 
 
+def test_group_role_mapping_can_only_keep_or_lower_telegram_privilege(tmp_path):
+    database = connect(tmp_path / "control.db")
+    migrate(tmp_path / "control.db", tmp_path / "jobs.db")
+    mapping = dict(DEFAULT_ROLE_MAPPING)
+    mapping["administrator"] = "member"
+    database.execute(
+        "UPDATE system_meta SET value=? WHERE key='group_role_mapping'",
+        (json.dumps(mapping),),
+    )
+    assert role_for_status(database, "administrator") == "member"
+    database.execute(
+        "UPDATE system_meta SET value=? WHERE key='group_role_settings'",
+        (json.dumps({"enabled": False}),),
+    )
+    assert role_for_status(database, "administrator") == "admin"
+    assert role_for_status(database, "future_telegram_status") == "member"
+    acl = ACLEngine(database)
+    acl.cache_member(-100, 11, "future", "Future Status", "member", "unknown")
+    assert not acl.check(11, -100, is_private=False).allowed
+    database.close()
+
+    unsafe = dict(DEFAULT_ROLE_MAPPING)
+    unsafe["member"] = "admin"
+    with pytest.raises(ValueError, match="cannot escalate"):
+        validate_role_mapping(unsafe)
+
+
+@pytest.mark.asyncio
+async def test_builtin_memory_is_persistent_and_isolated_per_user(tmp_path):
+    runtime = build_runtime(tmp_path)
+    runtime.control_db.execute(
+        """INSERT INTO module_settings(module_id,endpoint,config_json,enabled)
+        VALUES('memory','','{"provider":"builtin","max_results":3}',1)"""
+    )
+    runtime.control_db.commit()
+    runtime.reload_config()
+    request = JobRequest(
+        bot_id="worker-memory",
+        chat_id=10,
+        user_id=42,
+        steps=[JobStep(module="memory")],
+    )
+    await runtime._run_step(
+        JobStep(module="memory", action="store", params={"query": "My favorite color is blue"}),
+        request,
+        {"text": "Your favorite color is blue."},
+    )
+
+    recalled = await runtime._run_step(
+        JobStep(module="memory", action="retrieve", params={"query": "What color do I like?"}),
+        request,
+        {},
+    )
+    other_user = await runtime._run_step(
+        JobStep(module="memory", action="retrieve", params={"query": "What color do I like?"}),
+        request.model_copy(update={"user_id": 99}),
+        {},
+    )
+
+    assert "favorite color is blue" in recalled["text"]
+    assert other_user == {}
+    assert runtime.jobs_db.execute(
+        "SELECT COUNT(*) FROM memory_entries WHERE bot_id='worker-memory' AND user_id=42"
+    ).fetchone()[0] == 1
+    runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_builtin_memory_scopes_by_chat_or_user_and_expires_entries(tmp_path):
+    runtime = build_runtime(tmp_path)
+    runtime.control_db.execute(
+        """INSERT INTO module_settings(module_id,endpoint,config_json,enabled)
+        VALUES('memory','','{"provider":"builtin","memory_scope":"chat","ttl_days":30}',1)"""
+    )
+    runtime.control_db.commit()
+    runtime.reload_config()
+    request = JobRequest(
+        bot_id="worker-memory",
+        chat_id=10,
+        user_id=42,
+        steps=[JobStep(module="memory")],
+    )
+    runtime._run_builtin_memory(
+        JobStep(module="memory", action="store", params={"query": "My office is in Oslo"}),
+        request,
+        {"text": "The office location is Oslo."},
+    )
+
+    isolated = runtime._run_builtin_memory(
+        JobStep(module="memory", action="retrieve", params={"query": "Where is the office?"}),
+        request.model_copy(update={"chat_id": 20}),
+        {},
+    )
+    assert isolated == {}
+
+    runtime.control_db.execute(
+        """UPDATE module_settings SET config_json=?
+        WHERE module_id='memory'""",
+        ('{"provider":"builtin","memory_scope":"user","ttl_days":30}',),
+    )
+    runtime.control_db.commit()
+    runtime.reload_config()
+    shared = runtime._run_builtin_memory(
+        JobStep(module="memory", action="retrieve", params={"query": "Where is the office?"}),
+        request.model_copy(update={"chat_id": 20}),
+        {},
+    )
+    assert "Oslo" in shared["text"]
+
+    runtime.jobs_db.execute(
+        "UPDATE memory_entries SET created_at=datetime('now','-60 days')"
+    )
+    runtime.jobs_db.commit()
+    runtime._run_builtin_memory(
+        JobStep(module="memory", action="retrieve", params={"query": "Where is the office?"}),
+        request,
+        {},
+    )
+    assert runtime.jobs_db.execute("SELECT COUNT(*) FROM memory_entries").fetchone()[0] == 0
+    runtime.close()
+
+
+def test_builtin_memory_can_be_shared_only_within_one_bot(tmp_path):
+    runtime = build_runtime(tmp_path)
+    runtime.control_db.execute(
+        """INSERT INTO module_settings(module_id,endpoint,config_json,enabled)
+        VALUES('memory','','{"provider":"builtin","memory_scope":"bot","ttl_days":0}',1)"""
+    )
+    runtime.control_db.commit()
+    runtime.reload_config()
+    request = JobRequest(
+        bot_id="shared-worker",
+        chat_id=10,
+        user_id=42,
+        steps=[JobStep(module="memory")],
+    )
+    runtime._run_builtin_memory(
+        JobStep(module="memory", action="store", params={"query": "Project code is amber"}),
+        request,
+        {"text": "The project code is amber."},
+    )
+
+    shared = runtime._run_builtin_memory(
+        JobStep(module="memory", action="retrieve", params={"query": "What is the project code?"}),
+        request.model_copy(update={"user_id": 99, "chat_id": 20}),
+        {},
+    )
+    other_bot = runtime._run_builtin_memory(
+        JobStep(module="memory", action="retrieve", params={"query": "What is the project code?"}),
+        request.model_copy(update={"bot_id": "different-worker"}),
+        {},
+    )
+
+    assert "amber" in shared["text"]
+    assert other_bot == {}
+    runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_builtin_memory_summarizes_after_configured_threshold(tmp_path, monkeypatch):
+    runtime = build_runtime(tmp_path)
+    runtime.save_endpoint(
+        "llm_main",
+        EndpointConfig(
+            host="http://127.0.0.1",
+            port=9912,
+            model_name="memory-summary-model",
+            max_retries=0,
+        ),
+    )
+    runtime.control_db.execute(
+        """INSERT INTO module_settings(module_id,endpoint,config_json,enabled)
+        VALUES('memory','','{"provider":"builtin","summarize_enabled":true,"summarize_after":4}',1)"""
+    )
+    runtime.control_db.commit()
+    runtime.reload_config()
+
+    async def summarize(config, messages):
+        assert "factual memory summary" in messages[0]["content"]
+        return "User prefers short Russian answers and lives in Oslo."
+
+    monkeypatch.setattr(runtime_module, "chat", summarize)
+    request = JobRequest(
+        bot_id="summary-worker",
+        chat_id=10,
+        user_id=42,
+        steps=[JobStep(module="memory")],
+    )
+    for number in range(4):
+        runtime._run_builtin_memory(
+            JobStep(
+                module="memory",
+                action="store",
+                params={"query": f"Preference {number}"},
+            ),
+            request,
+            {"text": f"Stable fact {number}"},
+        )
+
+    await runtime._run_step(
+        JobStep(module="memory", action="summarize"),
+        request,
+        {},
+    )
+    summary = runtime.jobs_db.execute(
+        "SELECT summary,last_entry_id FROM memory_summaries WHERE bot_id=? AND user_id=?",
+        ("summary-worker", 42),
+    ).fetchone()
+    assert summary["summary"].endswith("Oslo.")
+    assert summary["last_entry_id"] == 4
+    runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_module_step_uses_configured_backend_fallback(tmp_path, monkeypatch):
+    runtime = build_runtime(tmp_path)
+    runtime.control_db.execute(
+        """INSERT INTO module_settings(module_id,endpoint,config_json,enabled)
+        VALUES('stt','http://primary.local/run',
+        '{"provider":"http","fallback_backend":"openai_compatible"}',1)"""
+    )
+    runtime.control_db.commit()
+    runtime.reload_config()
+    calls = []
+
+    async def fake_module(self, module, step, state, provider_override=None):
+        calls.append(provider_override or "http")
+        if provider_override is None:
+            raise RuntimeError("primary backend unavailable")
+        return {**state, "text": "fallback transcript"}
+
+    monkeypatch.setattr(BrokerRuntime, "_run_http_module", fake_module)
+    request = JobRequest(
+        bot_id="fallback-worker",
+        chat_id=1,
+        user_id=2,
+        steps=[JobStep(module="stt")],
+    )
+    result = await runtime._run_step(request.steps[0], request, {})
+
+    assert calls == ["http", "openai_compatible"]
+    assert result["text"] == "fallback transcript"
+    runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_image_gen_runtime_dispatches_to_stable_diffusion_adapter(tmp_path, monkeypatch):
+    runtime = build_runtime(tmp_path)
+    runtime.control_db.execute(
+        """INSERT INTO module_settings(module_id,endpoint,config_json,enabled)
+        VALUES('image_gen','http://127.0.0.1:7860/v1',
+        '{"provider":"stable_diffusion_webui","timeout_sec":600}',1)"""
+    )
+    runtime.control_db.commit()
+    runtime.reload_config()
+    observed = {}
+
+    async def fake_adapter(module, endpoint, api_key, config, step, state, artifacts):
+        observed.update(module=module, endpoint=endpoint, config=config)
+        return {
+            **state,
+            "artifact_base64": base64.b64encode(b"generated-png").decode("ascii"),
+            "artifact_category": "images",
+            "artifact_suffix": ".png",
+        }
+
+    monkeypatch.setattr(runtime_module, "run_openai_compatible_module", fake_adapter)
+    result = await runtime._run_http_module_impl(
+        "image_gen",
+        JobStep(module="image_gen"),
+        {"text": "a cat in space"},
+    )
+
+    assert observed["module"] == "image_gen"
+    assert observed["endpoint"] == "http://127.0.0.1:7860/v1"
+    assert observed["config"]["provider"] == "stable_diffusion_webui"
+    assert result["artifacts"][0]["category"] == "images"
+    runtime.close()
+
+
 def test_endpoint_hot_reload_encrypts_and_versions(tmp_path):
     runtime = build_runtime(tmp_path)
     initial = runtime.current_config_version()
@@ -175,6 +469,216 @@ def test_endpoint_hot_reload_encrypts_and_versions(tmp_path):
     assert mcp_version == runtime.current_config_version()
     runtime.control_db.execute("UPDATE mcp_servers SET enabled=0 WHERE server_id='search'")
     runtime.close()
+
+
+def test_admin_api_lists_models_reported_by_configured_local_server(tmp_path, monkeypatch):
+    settings = build_settings(tmp_path)
+    app = create_app(settings)
+    requests = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "object": "list",
+                "data": [
+                    {"id": "local-vision", "object": "model"},
+                    {"id": "local-chat", "object": "model"},
+                ],
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            requests.append((url, headers))
+            return FakeResponse()
+
+    monkeypatch.setattr(broker_main.httpx, "AsyncClient", FakeAsyncClient)
+    with TestClient(app) as client:
+        response = client.post(
+            "/admin/endpoints/discover",
+            headers={"Authorization": "Bearer test-token"},
+            json={
+                "host": "http://127.0.0.1",
+                "port": 9912,
+                "base_path": "/v1",
+                "model_name": "model-discovery",
+                "api_key": "local-key",
+                "timeout_sec": 12,
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["models"] == ["local-chat", "local-vision"]
+    assert requests == [
+        (
+            "http://127.0.0.1:9912/v1/models",
+            {"Authorization": "Bearer local-key"},
+        )
+    ]
+
+
+def test_admin_api_lists_models_reported_by_configured_local_server(tmp_path, monkeypatch):
+    settings = build_settings(tmp_path)
+    app = create_app(settings)
+    requests = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "object": "list",
+                "data": [
+                    {"id": "local-vision", "object": "model"},
+                    {"id": "local-chat", "object": "model"},
+                ],
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            requests.append((url, headers))
+            return FakeResponse()
+
+    monkeypatch.setattr(broker_main.httpx, "AsyncClient", FakeAsyncClient)
+    with TestClient(app) as client:
+        response = client.post(
+            "/admin/endpoints/discover",
+            headers={"Authorization": "Bearer test-token"},
+            json={
+                "host": "http://127.0.0.1",
+                "port": 9912,
+                "base_path": "/v1",
+                "api_key": "local-key",
+                "timeout_sec": 12,
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["models"] == ["local-chat", "local-vision"]
+    assert requests == [
+        (
+            "http://127.0.0.1:9912/v1/models",
+            {"Authorization": "Bearer local-key"},
+        )
+    ]
+
+
+def test_broker_admin_api_persists_busting_profiles_and_status(tmp_path):
+    app = create_app(build_settings(tmp_path))
+    headers = {"Authorization": "Bearer test-token"}
+    profile = {
+        "enabled": True,
+        "profiles": [{
+            "id": "vision",
+            "name": "Vision",
+            "modules": ["media_docs"],
+            "start_script": r"C:\models\vision.bat",
+            "endpoint": "http://127.0.0.1:9914/v1",
+            "health_url": "http://127.0.0.1:9914/health",
+            "model_name": "vision-model",
+            "startup_timeout_sec": 180,
+            "shutdown_timeout_sec": 20,
+        }],
+    }
+
+    with TestClient(app) as client:
+        before = client.get("/admin/busting", headers=headers)
+        assert before.status_code == 200
+        assert before.json()["config"]["enabled"] is False
+
+        saved = client.put("/admin/busting", headers=headers, json=profile)
+        assert saved.status_code == 200
+        assert saved.json()["config_version"] > before.json()["config_version"]
+
+        current = client.get("/admin/busting", headers=headers)
+        assert current.json()["config"]["profiles"][0]["modules"] == ["media_docs"]
+        assert current.json()["status"]["buffered_jobs"] == 0
+        assert client.get("/health").json()["busting"]["enabled"] is True
+
+        invalid = client.put(
+            "/admin/busting",
+            headers=headers,
+            json={
+                "enabled": True,
+                "profiles": [
+                    {"id": "one", "name": "One", "modules": ["llm_main"], "start_script": "one.bat"},
+                    {"id": "two", "name": "Two", "modules": ["llm_main"], "start_script": "two.bat"},
+                ],
+            },
+        )
+        assert invalid.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_runtime_chat_routes_to_the_assigned_busting_endpoint(tmp_path, monkeypatch):
+    settings = build_settings(tmp_path)
+    settings.ensure_directories()
+    migrate(
+        settings.base_data_dir / "admin" / "control.db",
+        settings.base_data_dir / "audit" / "jobs.db",
+    )
+    runtime = BrokerRuntime(settings, SecretBox(settings.master_key))
+    runtime.busting.save(BustingConfig(
+        enabled=True,
+        profiles=[BustingProfile(
+            id="text",
+            name="Text model",
+            modules=["llm_main"],
+            start_script="text.bat",
+            endpoint="http://127.0.0.1:9914/v1",
+            model_name="profile-model",
+        )],
+    ))
+    routed = []
+
+    async def activate(profile):
+        runtime.busting._active_profile = profile
+
+    async def fake_chat(endpoint, messages):
+        routed.append((endpoint.base_url, endpoint.model_name, messages))
+        return "reply"
+
+    runtime.busting._ensure_active = activate
+    monkeypatch.setattr(runtime_module, "chat", fake_chat)
+    endpoint = EndpointConfig(
+        host="http://127.0.0.1",
+        port=9912,
+        base_path="/v1",
+        model_name="base-model",
+        timeout_sec=10,
+    )
+    try:
+        result = await runtime._chat(
+            "llm_main", endpoint, [{"role": "user", "content": "hello"}]
+        )
+        assert result == "reply"
+        assert routed[0][0] == "http://127.0.0.1:9914/v1"
+        assert routed[0][1] == "profile-model"
+        assert endpoint.base_url == "http://127.0.0.1:9912/v1"
+    finally:
+        await runtime.busting.close()
+        runtime.close()
 
 
 def test_admin_api_hot_reload_masks_secrets(tmp_path):
@@ -254,6 +758,52 @@ def test_admin_api_hot_reload_masks_secrets(tmp_path):
     ).fetchone()
     assert "endpoint-secret" not in preset_row["config_json"]
     assert preset_row["api_key_enc"] != "endpoint-secret"
+    database.close()
+
+
+def test_admin_api_validates_module_retry_and_file_limits(tmp_path):
+    settings = build_settings(tmp_path)
+    app = create_app(settings)
+    headers = {"Authorization": "Bearer test-token"}
+    with TestClient(app) as client:
+        response = client.put(
+            "/admin/modules/media_docs",
+            headers=headers,
+            json={
+                "enabled": True,
+                "endpoint": "http://vision.local/v1",
+                "config": {
+                    "provider": "openai_compatible",
+                    "model_name": "vision-model",
+                    "max_retries": 8,
+                },
+            },
+        )
+    assert response.status_code == 422
+
+
+def test_admin_api_accepts_bing_rss_without_endpoint_or_key(tmp_path):
+    settings = build_settings(tmp_path)
+    app = create_app(settings)
+    headers = {"Authorization": "Bearer test-token"}
+    with TestClient(app) as client:
+        response = client.put(
+            "/admin/mcp-search",
+            json={
+                "engine": "bing",
+                "enabled": True,
+                "api_key": "",
+                "endpoint": "",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200
+
+    database = connect(settings.base_data_dir / "admin" / "control.db")
+    config = database.execute(
+        "SELECT engine,endpoint,enabled FROM mcp_search_config WHERE id=1"
+    ).fetchone()
+    assert tuple(config) == ("bing", "", 1)
     database.close()
 
 
@@ -433,6 +983,49 @@ def test_artifact_ttl_purges_old_files(tmp_path):
     assert store.purge_expired() == 1
     with pytest.raises(FileNotFoundError):
         store.resolve(artifact_id)
+
+
+@pytest.mark.asyncio
+async def test_http_module_persists_returned_base64_artifact(tmp_path, monkeypatch):
+    runtime = build_runtime(tmp_path)
+    runtime._module_state["tts"] = {
+        "enabled": True,
+        "endpoint": "http://adapter.test/tts",
+        "api_key": "",
+        "config": {},
+    }
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "artifact_base64": base64.b64encode(b"audio-bytes").decode("ascii"),
+                "artifact_category": "audio",
+                "artifact_suffix": ".mp3",
+            }
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(runtime_module.httpx, "AsyncClient", FakeClient)
+    result = await runtime._run_http_module("tts", JobStep(module="tts"), {})
+
+    artifact = result["artifacts"][0]
+    assert artifact["category"] == "audio"
+    assert runtime.artifacts.resolve(artifact["artifact_id"]).read_bytes() == b"audio-bytes"
+    runtime.close()
 
 
 @pytest.mark.asyncio

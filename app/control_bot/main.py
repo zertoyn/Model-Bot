@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from aiogram import Bot, Dispatcher, F
@@ -16,8 +18,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.config import Settings
+from app.busting.config import BustingConfig
 from app.db import bump_config_version, connect, migrate
 from app.security import SecretBox, mask_secret
+from app.triggers import validate_bot_triggers
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,11 @@ class EndpointWizard(StatesGroup):
     port = State()
     model = State()
     api_key = State()
+    base_path = State()
+    timeout_sec = State()
+    max_retries = State()
+    allow_fallback = State()
+    enabled = State()
 
 
 class BotWizard(StatesGroup):
@@ -36,6 +45,13 @@ class BotWizard(StatesGroup):
 
 class BotPromptWizard(StatesGroup):
     prompt = State()
+
+
+class BotLifecycleWizard(StatesGroup):
+    status_chat_id = State()
+    startup_message = State()
+    shutdown_message = State()
+    triggers = State()
 
 
 class ACLWizard(StatesGroup):
@@ -75,15 +91,42 @@ class ModuleWizard(StatesGroup):
     config = State()
 
 
+class BustingWizard(StatesGroup):
+    config = State()
+
+
 class MCPTestWizard(StatesGroup):
     bot_id = State()
     tool = State()
     arguments = State()
 
 
+def _redact_config(value):
+    sensitive = re.compile(r"(api.?key|token|password|secret|authorization|credential)", re.I)
+    if isinstance(value, dict):
+        return {
+            key: "[hidden]" if sensitive.search(str(key)) else _redact_config(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_config(item) for item in value]
+    return value
+
+
+def _display_url(value: str) -> str:
+    parsed = urlsplit(value)
+    if not parsed.scheme or not parsed.hostname:
+        return value[:250]
+    host = parsed.hostname
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    return f"{parsed.scheme}://{host}{parsed.path}"
+
+
 def menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Быстрый старт", callback_data="quick:start")],
+        [InlineKeyboardButton(text="Текущие применённые параметры", callback_data="menu:applied")],
         [InlineKeyboardButton(text="Рабочие боты", callback_data="menu:bots"),
          InlineKeyboardButton(text="AI-модель", callback_data="menu:endpoint")],
         [InlineKeyboardButton(text="Помощь", callback_data="menu:help"),
@@ -126,7 +169,16 @@ class ControlBot:
         self.dp.message.register(self.endpoint_port, EndpointWizard.port)
         self.dp.message.register(self.endpoint_model, EndpointWizard.model)
         self.dp.message.register(self.endpoint_key, EndpointWizard.api_key)
+        self.dp.message.register(self.endpoint_base_path, EndpointWizard.base_path)
+        self.dp.message.register(self.endpoint_timeout, EndpointWizard.timeout_sec)
+        self.dp.message.register(self.endpoint_retries, EndpointWizard.max_retries)
+        self.dp.message.register(self.endpoint_fallback, EndpointWizard.allow_fallback)
+        self.dp.message.register(self.endpoint_enabled, EndpointWizard.enabled)
         self.dp.message.register(self.add_bot_token, BotWizard.token)
+        self.dp.message.register(self.set_bot_status_chat, BotLifecycleWizard.status_chat_id)
+        self.dp.message.register(self.set_bot_startup_message, BotLifecycleWizard.startup_message)
+        self.dp.message.register(self.set_bot_shutdown_message, BotLifecycleWizard.shutdown_message)
+        self.dp.message.register(self.set_bot_triggers, BotLifecycleWizard.triggers)
         self.dp.message.register(self.add_acl_entry, ACLWizard.user_id)
         self.dp.message.register(self.mcp_server_id, MCPWizard.server_id)
         self.dp.message.register(self.mcp_name, MCPWizard.name)
@@ -143,6 +195,7 @@ class ControlBot:
         self.dp.message.register(self.module_endpoint, ModuleWizard.endpoint)
         self.dp.message.register(self.module_api_key, ModuleWizard.api_key)
         self.dp.message.register(self.module_config, ModuleWizard.config)
+        self.dp.message.register(self.save_busting_config, BustingWizard.config)
         self.dp.message.register(self.mcp_test_bot, MCPTestWizard.bot_id)
         self.dp.message.register(self.mcp_test_tool, MCPTestWizard.tool)
         self.dp.message.register(self.mcp_test_arguments, MCPTestWizard.arguments)
@@ -173,20 +226,29 @@ class ControlBot:
     @staticmethod
     def help_text() -> str:
         return (
-            "Руководство по настройке\n\n"
-            "1) Откройте «Быстрый старт».\n"
-            "2) Настройте AI-модель. Для локального llama.cpp обычно нужны адрес "
-            "http://127.0.0.1, порт 9912, имя модели из конфигурации сервера и ключ «-», "
-            "если сервер не требует ключа.\n"
-            "3) Добавьте отдельного Telegram-бота в «Рабочие боты». Его токен выдаёт "
-            "@BotFather; бот проверит токен через Telegram и сохранит его зашифрованным.\n"
-            "4) Разрешите свой Telegram user ID в ACL. Без этого рабочий бот не отвечает "
-            "(политика по умолчанию — deny).\n\n"
-            "«AI-модель» меняет адрес/ключ inference endpoint. «Дополнительно» содержит "
-            "MCP, поиск, модули, ACL, пресеты и администраторов. Для каждого рабочего "
-            "бота можно отдельно задать system prompt в меню «Рабочие боты».\n"
-            "Секреты вводите только в личном чате с управляющим ботом. Команда /start "
-            "открывает меню, /help повторно показывает это руководство."
+            "Руководство по настройке управляющего бота\n\n"
+            "Быстрый запуск:\n"
+            "1. Откройте «Быстрый старт» и настройте основную AI-модель. Для локального "
+            "llama.cpp укажите host http://127.0.0.1, порт 9912 и модель, заданную сервером; "
+            "ключ оставьте пустым или введите '-' если ключ не нужен. llama-server должен "
+            "быть запущен отдельно: управляющий бот и панель только подключаются к нему, "
+            "не запускают и не останавливают внешний процесс. Для сервера на другом ПК "
+            "укажите его LAN-адрес, доступный машине с ботом.\n"
+            "2. В «Рабочие боты» добавьте отдельного бота. Токен выдаёт @BotFather; "
+            "управляющий бот проверит и зашифрует его.\n"
+            "3. В ACL разрешите свой числовой Telegram user ID. Политика по умолчанию — deny.\n"
+            "4. В «Рабочие боты → Настройки» включите reply, укажите чат уведомлений "
+            "и задайте тексты запуска/остановки. Можно использовать {bot_name}, {username}, "
+            "{id}, {timestamp}, {reason}; '-' отключает шаблон.\n\n"
+            "Промт задаётся отдельно для каждого рабочего бота и применяется к его ответам. "
+            "«Дополнительно» содержит MCP, модули, пресеты и админ-права. Модули можно "
+            "оставить выключенными; для них требуются отдельные совместимые сервисы. "
+            "Встроенная память хранит контекст в SQLite; /reset в рабочем боте сбрасывает "
+            "историю согласно выбранной области памяти.\n\n"
+            "Токены и API-ключи отправляйте только в личный чат с управляющим ботом. "
+            "Не публикуйте их и не вставляйте в промты. /start открывает меню, /help "
+            "повторно показывает эту инструкцию. Кнопка «Назад» возвращает в меню, "
+            "«Отмена» закрывает текущий диалог."
         )
 
     async def help(self, message: Message) -> None:
@@ -216,7 +278,9 @@ class ControlBot:
         else:
             acl_status = "нет персонального разрешения (доступ из доверенной группы тоже возможен)"
         endpoint_status = (
-            f"включён ({endpoint['host']}:{endpoint['port']}, модель {endpoint['model_name']})"
+            f"включён ({endpoint['host']}:{endpoint['port']}{endpoint['base_path']}, "
+            f"модель {endpoint['model_name']}, timeout {endpoint['timeout_sec']}s, "
+            f"retries {endpoint['max_retries']})"
             if endpoint and endpoint["enabled"]
             else "не настроен"
         )
@@ -225,8 +289,9 @@ class ControlBot:
             f"1. AI-модель: {endpoint_status}\n"
             f"2. Рабочие Telegram-боты: {bot_count} включено\n"
             f"3. Доступ для вашего аккаунта: {acl_status}\n\n"
-            "Нажмите нужный шаг. Не меняйте адреса и ключи, если используете локальный "
-            "llama.cpp и он уже отвечает."
+            "Нажмите нужный шаг. Управляющий бот не управляет процессом llama.cpp. "
+            "Убедитесь, что отдельный llama-server запущен, а host, port и имя модели "
+            "указаны в настройках AI."
         )
         buttons = [
             [InlineKeyboardButton(text="1. Настроить AI-модель", callback_data="menu:endpoint")],
@@ -257,12 +322,112 @@ class ControlBot:
                      InlineKeyboardButton(text="MCP", callback_data="menu:mcp")],
                     [InlineKeyboardButton(text="Резервный поиск", callback_data="menu:search"),
                      InlineKeyboardButton(text="Модули", callback_data="menu:modules")],
+                    [InlineKeyboardButton(text="Busting — одна видеокарта", callback_data="menu:busting")],
                     [InlineKeyboardButton(text="Пресеты", callback_data="menu:presets"),
                      InlineKeyboardButton(text="Администраторы", callback_data="menu:admins")],
                     [InlineKeyboardButton(text="Очистить артефакты", callback_data="menu:artifacts")],
                     [InlineKeyboardButton(text="Назад", callback_data="back")],
                 ]),
             )
+
+    async def show_busting(
+        self, callback: CallbackQuery, state: FSMContext
+    ) -> None:
+        if not callback.from_user or not self.permitted(
+            callback.from_user.id, "can_edit_endpoints"
+        ):
+            await callback.answer("Недостаточно прав", show_alert=True)
+            return
+        headers = {"Authorization": f"Bearer {self.settings.broker_admin_token}"}
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.get(
+                    f"{self.settings.broker_url}/admin/busting", headers=headers
+                )
+                response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            if callback.message:
+                await callback.message.edit_text(
+                    "Не удалось получить настройки Busting из Broker. Проверьте, что Broker запущен.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="Назад", callback_data="menu:advanced")
+                    ]]),
+                )
+            return
+        config = payload.get("config", {"enabled": False, "profiles": []})
+        status_value = payload.get("status", {})
+        encoded = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
+        displayed_config = encoded if len(encoded) <= 2600 else (
+            "Конфигурация слишком длинная для Telegram; просмотрите её на странице Busting сайта."
+        )
+        await state.set_state(BustingWizard.config)
+        if callback.message:
+            await callback.message.edit_text(
+                "Busting — последовательная смена профилей моделей для одной GPU.\n\n"
+                f"Включён: {'да' if config.get('enabled') else 'нет'}\n"
+                f"Активная модель: {status_value.get('active_name') or 'нет'}\n"
+                f"Видеопроцесс работает: {'да' if status_value.get('process_running') else 'нет'}\n"
+                f"Запросы в буфере Broker: {status_value.get('buffered_jobs', 0)}\n\n"
+                "Простая настройка: откройте страницу Dashboard → Busting, добавьте профиль и "
+                "выберите BAT-файл; адрес и порт будут предложены автоматически. Здесь оставлен "
+                "расширенный режим редактирования JSON.\n\n"
+                "Отправьте полный JSON-конфиг для сохранения. Профиль без start_script "
+                "или модуль без профиля используют штатный endpoint. Во время загрузки "
+                "запросы остаются в устойчивой очереди Broker.\n\n"
+                f"Текущий JSON:\n{displayed_config}",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="Отмена", callback_data="menu:advanced")
+                ]]),
+            )
+
+    async def save_busting_config(
+        self, message: Message, state: FSMContext
+    ) -> None:
+        if not message.from_user or not self.permitted(
+            message.from_user.id, "can_edit_endpoints"
+        ):
+            await state.clear()
+            await message.answer("Недостаточно прав.")
+            return
+        try:
+            value = BustingConfig.model_validate_json(message.text or "")
+        except ValueError as exc:
+            await message.answer(
+                f"Конфигурация не сохранена: {exc}\n"
+                "Отправьте корректный JSON-объект или нажмите «Отмена»."
+            )
+            return
+        headers = {"Authorization": f"Bearer {self.settings.broker_admin_token}"}
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                response = await client.put(
+                    f"{self.settings.broker_url}/admin/busting",
+                    json=value.model_dump(),
+                    headers=headers,
+                )
+                response.raise_for_status()
+            result = response.json()
+        except httpx.HTTPStatusError as exc:
+            try:
+                detail = exc.response.json().get("detail", "Broker отклонил конфигурацию.")
+            except ValueError:
+                detail = "Broker отклонил конфигурацию."
+            await message.answer(f"Конфигурация не сохранена: {detail}")
+            return
+        except (httpx.HTTPError, ValueError):
+            await message.answer(
+                "Не удалось сохранить конфигурацию Busting: Broker недоступен."
+            )
+            return
+        await state.clear()
+        await message.answer(
+            "Настройки Busting сохранены "
+            f"(config_version={result.get('config_version', 'unknown')}). "
+            "Скрипт без файла или модуль без назначенного профиля не активируются; "
+            "остальные модули работают штатно.",
+            reply_markup=menu(),
+        )
 
     async def on_unmatched_text(self, message: Message, state: FSMContext) -> None:
         text = (message.text or "").strip()
@@ -286,6 +451,9 @@ class ControlBot:
         elif data == "quick:start":
             await state.clear()
             await self.show_quick_start(callback)
+        elif data == "menu:applied":
+            await state.clear()
+            await self.show_applied_settings(callback)
         elif data == "menu:help":
             await state.clear()
             if callback.message:
@@ -299,6 +467,9 @@ class ControlBot:
         elif data == "menu:advanced":
             await state.clear()
             await self.show_advanced(callback)
+        elif data == "menu:busting":
+            await state.clear()
+            await self.show_busting(callback, state)
         elif data == "quick:allow_me":
             if not self.permitted(callback.from_user.id, "can_edit_acl"):
                 await callback.answer("Недостаточно прав", show_alert=True)
@@ -329,18 +500,7 @@ class ControlBot:
             ):
                 await callback.answer("Недостаточно прав", show_alert=True)
                 return
-            await state.update_data(endpoint_slot="llm_main")
-            await state.set_state(EndpointWizard.host)
-            if callback.message:
-                await callback.message.edit_text(
-                    "Настройка основной AI-модели.\n\n"
-                    "Введите адрес сервера БЕЗ порта. Локальный llama.cpp: "
-                    "http://127.0.0.1\n"
-                    "Удалённый сервер: https://ваш-домен.example\n"
-                    "Порт и путь API задаются отдельно; для llama.cpp обычно порт 9912, "
-                    "путь /v1 добавится автоматически.",
-                    reply_markup=back(),
-                )
+            await self.begin_endpoint_setup(callback, state, "llm_main")
         elif data == "endpoint:slots":
             if not self.permitted(callback.from_user.id, "can_edit_endpoints") or not self.permitted(
                 callback.from_user.id, "can_edit_ai_keys"
@@ -366,14 +526,7 @@ class ControlBot:
             if slot not in {"llm_main", "llm_fallback", "memory_llm"}:
                 await callback.answer("Неизвестный endpoint slot", show_alert=True)
                 return
-            await state.update_data(endpoint_slot=slot)
-            await state.set_state(EndpointWizard.host)
-            if callback.message:
-                await callback.message.edit_text(
-                    "Введите адрес сервера БЕЗ порта, например http://127.0.0.1. "
-                    "Порт и путь /v1 задаются отдельно.",
-                    reply_markup=back(),
-                )
+            await self.begin_endpoint_setup(callback, state, slot)
         elif data == "menu:bots":
             if not self.permitted(callback.from_user.id, "can_manage_bots"):
                 await callback.answer("Недостаточно прав", show_alert=True)
@@ -406,7 +559,11 @@ class ControlBot:
                 "SELECT username,system_prompt FROM bots WHERE bot_id=?", (bot_id,)
             ).fetchone()
             if row is None:
-                await callback.answer("Рабочий бот не найден", show_alert=True)
+                if callback.message:
+                    await callback.message.edit_text(
+                        "Рабочий бот не найден. Обновите список ботов.",
+                        reply_markup=menu(),
+                    )
                 return
             await state.update_data(prompt_bot_id=bot_id)
             await state.set_state(BotPromptWizard.prompt)
@@ -419,6 +576,102 @@ class ControlBot:
                     "чтобы очистить промт. Новое значение применяется к следующим запросам.",
                     reply_markup=back(),
                 )
+        elif data.startswith("bot:settings:"):
+            if not self.permitted(callback.from_user.id, "can_manage_bots"):
+                await callback.answer("Недостаточно прав", show_alert=True)
+                return
+            await state.clear()
+            await self.show_bot_settings(callback, data.rsplit(":", 1)[1])
+        elif data.startswith("bot:triggers:"):
+            if not self.permitted(callback.from_user.id, "can_manage_bots"):
+                await callback.answer("Недостаточно прав", show_alert=True)
+                return
+            bot_id = data.rsplit(":", 1)[1]
+            row = self.db.execute(
+                "SELECT username,triggers_json FROM bots WHERE bot_id=?", (bot_id,)
+            ).fetchone()
+            if row is None:
+                await callback.answer("Рабочий бот не найден", show_alert=True)
+                return
+            try:
+                current_triggers = validate_bot_triggers(json.loads(row["triggers_json"] or "[]"))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                current_triggers = []
+            await state.clear()
+            await state.update_data(trigger_bot_id=bot_id)
+            await state.set_state(BotLifecycleWizard.triggers)
+            if callback.message:
+                await callback.message.edit_text(
+                    f"Триггеры @{row['username'] or bot_id}\n"
+                    f"Сейчас применены: {json.dumps(current_triggers, ensure_ascii=False)}\n\n"
+                    "Отправьте JSON-массив правил или '-' чтобы удалить все.\n"
+                    "Пример: [{\"trigger\":\"нарисуй\",\"module\":\"image_gen\"},"
+                    "{\"trigger\":\"озвучь\",\"module\":\"tts\"}]\n"
+                    "Триггер срабатывает в начале сообщения, без учёта регистра. "
+                    "Текст после слова передаётся модулю как запрос. Текстовые модули: "
+                    "llm_main, web_research, mcp_search, memory, tts, image_gen. "
+                    "Документы и STT используют вложения, поэтому не являются текстовыми триггерами.",
+                    reply_markup=back(),
+                )
+        elif data.startswith("bot:reply:"):
+            if not self.permitted(callback.from_user.id, "can_manage_bots"):
+                await callback.answer("Недостаточно прав", show_alert=True)
+                return
+            bot_id = data.rsplit(":", 1)[1]
+            row = self.db.execute(
+                "SELECT reply_to_message FROM bots WHERE bot_id=?", (bot_id,)
+            ).fetchone()
+            if row is None:
+                await callback.answer("Рабочий бот не найден", show_alert=True)
+                return
+            self.db.execute(
+                """UPDATE bots SET reply_to_message=?,updated_at=CURRENT_TIMESTAMP
+                WHERE bot_id=?""",
+                (int(not bool(row["reply_to_message"])), bot_id),
+            )
+            bump_config_version(self.db)
+            self.db.commit()
+            await self.show_bot_settings(callback, bot_id)
+        elif data.startswith("bot:setting:"):
+            if not self.permitted(callback.from_user.id, "can_manage_bots"):
+                await callback.answer("Недостаточно прав", show_alert=True)
+                return
+            _, _, field, bot_id = data.split(":", 3)
+            state_by_field = {
+                "status-chat": BotLifecycleWizard.status_chat_id,
+                "startup": BotLifecycleWizard.startup_message,
+                "shutdown": BotLifecycleWizard.shutdown_message,
+            }
+            if field not in state_by_field:
+                await callback.answer("Неизвестная настройка бота", show_alert=True)
+                return
+            row = self.db.execute(
+                "SELECT bot_id FROM bots WHERE bot_id=?", (bot_id,)
+            ).fetchone()
+            if row is None:
+                await callback.answer("Рабочий бот не найден", show_alert=True)
+                return
+            await state.clear()
+            await state.update_data(lifecycle_bot_id=bot_id)
+            await state.set_state(state_by_field[field])
+            prompts = {
+                "status-chat": (
+                    "Введите числовой chat_id для уведомлений о запуске и остановке. "
+                    "Введите 0, чтобы отключить такие уведомления."
+                ),
+                "startup": (
+                    "Введите шаблон сообщения при запуске (до 1000 символов). "
+                    "Переменные: {bot_name}, {username}, {id}, {timestamp}, {reason}. "
+                    "Введите '-' чтобы отключить."
+                ),
+                "shutdown": (
+                    "Введите шаблон сообщения при остановке (до 1000 символов). "
+                    "Переменные: {bot_name}, {username}, {id}, {timestamp}, {reason}. "
+                    "Введите '-' чтобы отключить."
+                ),
+            }
+            if callback.message:
+                await callback.message.edit_text(prompts[field], reply_markup=back())
         elif data.startswith("bot:toggle:"):
             if not self.permitted(callback.from_user.id, "can_manage_bots"):
                 await callback.answer("Недостаточно прав", show_alert=True)
@@ -467,10 +720,68 @@ class ControlBot:
             if module_id not in {"memory", "media_docs", "stt", "image_gen", "tts"}:
                 await callback.answer("Неизвестный модуль", show_alert=True)
                 return
-            await state.update_data(module_id=module_id)
+            configured_module = self.db.execute(
+                "SELECT endpoint,api_key_enc,enabled,config_json FROM module_settings WHERE module_id=?",
+                (module_id,),
+            ).fetchone()
+            current_config = {}
+            if configured_module:
+                try:
+                    current_config = json.loads(configured_module["config_json"] or "{}")
+                except json.JSONDecodeError:
+                    current_config = {}
+            current_endpoint = configured_module["endpoint"] if configured_module else ""
+            current_key = (
+                self.secrets.decrypt(configured_module["api_key_enc"])
+                if configured_module and configured_module["api_key_enc"] else ""
+            )
+            current_enabled = bool(configured_module["enabled"]) if configured_module else False
+            await state.update_data(
+                module_id=module_id,
+                module_current_endpoint=current_endpoint,
+                module_current_api_key=current_key,
+                module_current_enabled=current_enabled,
+                module_current_config=current_config,
+            )
             await state.set_state(ModuleWizard.endpoint)
             if callback.message:
-                await callback.message.edit_text("Введите HTTP(S) adapter URL или '-' для выключения модуля.", reply_markup=back())
+                guidance = {
+                    "memory": (
+                        "Memory хранит пары вопрос–ответ в SQLite. Укажите '-' для встроенного "
+                        "варианта или HTTP(S) URL для внешнего adapter."
+                    ),
+                    "media_docs": (
+                        "Для документов можно использовать встроенное извлечение текста. Для "
+                        "изображений укажите OpenAI-compatible Base URL /v1 с vision-моделью; "
+                        "для llama.cpp сервер должен быть запущен с совместимым mmproj. "
+                        "Сканированные PDF требуют OCR backend."
+                    ),
+                    "stt": (
+                        "Нужен STT-сервис с OpenAI-compatible маршрутом /audio/transcriptions. "
+                        "Укажите его Base URL, например http://127.0.0.1:PORT/v1."
+                    ),
+                    "tts": (
+                        "Нужен TTS-сервис с OpenAI-compatible маршрутом /audio/speech. "
+                        "Обычный llama.cpp chat endpoint речь не синтезирует."
+                    ),
+                    "image_gen": (
+                        "Нужен image backend с OpenAI-compatible маршрутом /images/generations "
+                        "и ответом b64_json. Обычный llama.cpp chat endpoint изображения не создаёт."
+                    ),
+                }[module_id]
+                await callback.message.edit_text(
+                    f"Настройка модуля {module_id}\n"
+                    f"Применено сейчас: enabled={'yes' if current_enabled else 'no'}, "
+                    f"provider={current_config.get('provider', 'default')}, "
+                    f"URL={_display_url(current_endpoint) if current_endpoint else '(built-in / unset)'}, "
+                    f"key={mask_secret(current_key)}, "
+                    f"options={json.dumps(_redact_config(current_config), ensure_ascii=False)}\n\n"
+                    f"{guidance}\n\n"
+                    "Введите новый Base URL. '-' оставляет текущий; 'builtin' выбирает "
+                    "встроенный режим для memory/media_docs; 'off' выключает внешний модуль. "
+                    "Далее можно оставить ключ и JSON-параметры без изменений.",
+                    reply_markup=back(),
+                )
         elif data == "menu:mcp":
             if not self.permitted(callback.from_user.id, "can_manage_mcp"):
                 await callback.answer("Недостаточно прав", show_alert=True)
@@ -620,7 +931,7 @@ class ControlBot:
                     "которые явно используют модуль mcp_search.\n\nВыберите провайдера:",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text=engine, callback_data=f"search:engine:{engine}")]
-                    for engine in ("searxng", "tavily", "brave", "duckduckgo", "custom_http")
+                    for engine in ("searxng", "tavily", "brave", "duckduckgo", "bing", "custom_http")
                     ] + [[InlineKeyboardButton(text="Назад", callback_data="back")]]),
                 )
         elif data.startswith("search:engine:"):
@@ -628,7 +939,7 @@ class ControlBot:
                 await callback.answer("Недостаточно прав", show_alert=True)
                 return
             engine = data.rsplit(":", 1)[1]
-            if engine not in {"searxng", "tavily", "brave", "duckduckgo", "custom_http"}:
+            if engine not in {"searxng", "tavily", "brave", "duckduckgo", "bing", "custom_http"}:
                 await callback.answer("Неизвестный поисковик", show_alert=True)
                 return
             await state.update_data(search_engine=engine)
@@ -636,7 +947,7 @@ class ControlBot:
             if callback.message:
                 await callback.message.edit_text(
                     "Настройка поисковика: введите base URL/endpoint. Для локального SearXNG "
-                    "укажите его адрес; для DuckDuckGo без собственного URL отправьте '-'. "
+                    "укажите его адрес; для DuckDuckGo/Bing без своего URL отправьте '-'. "
                     "Следующим шагом бот спросит API key, если он требуется провайдеру.",
                     reply_markup=back(),
                 )
@@ -796,9 +1107,19 @@ class ControlBot:
                 )
                 return
             await state.clear()
+            applied = EndpointConfig.model_validate(endpoint)
             if callback.message:
                 await callback.message.edit_text(
-                    "Endpoint проверен и сохранён." if test_connection else "Endpoint сохранён без теста.",
+                    (
+                        "Endpoint проверен (/models ответил успешно) и применён."
+                        if test_connection else "Endpoint сохранён и применён без проверки."
+                    )
+                    + "\n"
+                    + f"Slot: {endpoint_slot}\nURL: {applied.base_url}\n"
+                    + f"Model: {applied.model_name}\nAPI key: {mask_secret(applied.api_key)}\n"
+                    + f"Timeout: {applied.timeout_sec}s · retries: {applied.max_retries}\n"
+                    + f"Fallback: {'on' if applied.allow_fallback else 'off'} · "
+                    + f"enabled: {'yes' if applied.enabled else 'no'}",
                     reply_markup=menu(),
                 )
         elif data == "menu:acl":
@@ -955,24 +1276,159 @@ class ControlBot:
         if callback.message:
             await callback.message.edit_text(text, reply_markup=back())
 
+    async def show_applied_settings(self, callback: CallbackQuery) -> None:
+        sections = ["Применённые настройки (секреты замаскированы)"]
+        endpoint_rows = self.db.execute(
+            """SELECT slot,host,port,base_path,api_key_enc,model_name,timeout_sec,
+            max_retries,allow_fallback,enabled FROM ai_endpoints ORDER BY slot"""
+        ).fetchall()
+        sections.append("\nAI endpoints:")
+        if endpoint_rows:
+            for row in endpoint_rows:
+                url = f"{row['host'].rstrip('/')}:{row['port']}{row['base_path']}"
+                sections.append(
+                    f"• {row['slot']} — {'enabled' if row['enabled'] else 'disabled'}\n"
+                    f"  URL: {_display_url(url)} · model: {row['model_name']}\n"
+                    f"  key: {mask_secret(self.secrets.decrypt(row['api_key_enc']) if row['api_key_enc'] else '')} · "
+                    f"timeout: {row['timeout_sec']}s · retries: {row['max_retries']} · "
+                    f"fallback: {'on' if row['allow_fallback'] else 'off'}"
+                )
+        else:
+            sections.append("• llm_main ещё не настроен")
+        module_rows = self.db.execute(
+            """SELECT module_id,endpoint,api_key_enc,config_json,enabled
+            FROM module_settings ORDER BY module_id"""
+        ).fetchall()
+        sections.append("\nModules:")
+        if module_rows:
+            for row in module_rows:
+                try:
+                    module_config = json.loads(row["config_json"] or "{}")
+                except json.JSONDecodeError:
+                    module_config = {"config_error": "invalid JSON"}
+                sections.append(
+                    f"• {row['module_id']} — {'enabled' if row['enabled'] else 'disabled'}; "
+                    f"provider={module_config.get('provider', 'default')}\n"
+                    f"  URL: {_display_url(row['endpoint']) if row['endpoint'] else '(built-in / unset)'} · "
+                    f"key: {mask_secret(self.secrets.decrypt(row['api_key_enc']) if row['api_key_enc'] else '')}\n"
+                    f"  options: {json.dumps(_redact_config(module_config), ensure_ascii=False)}"
+                )
+        else:
+            sections.append("• Дополнительные модули ещё не сохранены")
+        bot_rows = self.db.execute(
+            """SELECT bot_id,username,enabled,reply_to_message,triggers_json
+            FROM bots ORDER BY bot_id"""
+        ).fetchall()
+        sections.append("\nWorker bots:")
+        for row in bot_rows:
+            try:
+                triggers = validate_bot_triggers(json.loads(row["triggers_json"] or "[]"))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                triggers = []
+            sections.append(
+                f"• @{row['username'] or row['bot_id']} ({row['bot_id']}) — "
+                f"{'enabled' if row['enabled'] else 'disabled'}, reply="
+                f"{'on' if row['reply_to_message'] else 'off'}; "
+                f"triggers={json.dumps(triggers, ensure_ascii=False)}"
+            )
+        acl_counts = {
+            table: self.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("allowed_users", "blocked_users", "allowed_chats", "trusted_groups")
+        }
+        policy = self.db.execute(
+            "SELECT value FROM system_meta WHERE key='default_policy'"
+        ).fetchone()
+        sections.append(
+            "\nACL: "
+            + ", ".join(f"{key}={value}" for key, value in acl_counts.items())
+            + f"; default_policy={policy['value'] if policy else 'deny'}"
+        )
+        servers = self.db.execute(
+            "SELECT server_id,name,transport,enabled FROM mcp_servers ORDER BY server_id"
+        ).fetchall()
+        sections.append("\nMCP:")
+        sections.extend(
+            f"• {row['server_id']} / {row['name']} — {row['transport']}, "
+            f"{'enabled' if row['enabled'] else 'disabled'}"
+            for row in servers
+        )
+        search = self.db.execute(
+            "SELECT engine,enabled FROM mcp_search_config WHERE id=1"
+        ).fetchone()
+        sections.append(
+            f"Search adapter: {search['engine']} — "
+            f"{'enabled' if search['enabled'] else 'disabled'}"
+            if search else "Search adapter: not configured"
+        )
+        chunks: list[str] = []
+        current = ""
+        for section in sections:
+            if len(current) + len(section) + 2 > 3500:
+                if current:
+                    chunks.append(current)
+                current = section
+            else:
+                current = f"{current}\n\n{section}".strip()
+        if current:
+            chunks.append(current)
+        if callback.message:
+            await callback.message.edit_text(chunks[0], reply_markup=menu())
+            for chunk in chunks[1:]:
+                await callback.message.answer(chunk)
+
     async def show_modules(self, callback: CallbackQuery) -> None:
         rows = self.db.execute(
-            "SELECT module_id,endpoint,enabled FROM module_settings ORDER BY module_id"
+            "SELECT module_id,endpoint,api_key_enc,enabled,config_json FROM module_settings ORDER BY module_id"
         ).fetchall()
         configured = {row["module_id"]: row for row in rows}
         modules = ("memory", "media_docs", "stt", "image_gen", "tts")
+        applied = []
+        for module in modules:
+            row = configured.get(module)
+            if row:
+                try:
+                    options = json.loads(row["config_json"] or "{}")
+                except json.JSONDecodeError:
+                    options = {"config_error": "invalid JSON"}
+                applied.append(
+                    f"{module}: {'enabled' if row['enabled'] else 'disabled'}; "
+                    f"provider={options.get('provider', 'default')}; "
+                    f"URL={_display_url(row['endpoint']) if row['endpoint'] else 'built-in / unset'}; "
+                    f"key={mask_secret(self.secrets.decrypt(row['api_key_enc']) if row['api_key_enc'] else '')}; "
+                    f"options={json.dumps(_redact_config(options), ensure_ascii=False)}"
+                )
+            else:
+                applied.append(f"{module}: не настроен (выключен)")
         buttons = [[InlineKeyboardButton(
             text=f"{module} — {'вкл' if configured.get(module) and configured[module]['enabled'] else 'выкл'}",
             callback_data=f"module:edit:{module}",
         )] for module in modules]
         buttons.append([InlineKeyboardButton(text="Назад", callback_data="back")])
         if callback.message:
-            await callback.message.edit_text(
-                "Дополнительные адаптеры (STT, TTS, OCR/документы, память и генерация изображений). "
+            prefix = (
+                "Текущие применённые параметры модулей (ключи замаскированы):\n\n"
+            )
+            chunks: list[str] = []
+            current = prefix
+            for item in applied:
+                if len(current) + len(item) + 2 > 3500:
+                    chunks.append(current)
+                    current = item
+                else:
+                    current += ("\n\n" if current else "") + item
+            if current:
+                chunks.append(current)
+            chunks[0] += (
+                "\n\nДополнительные адаптеры (STT, TTS, документы, память и изображения). "
                 "Если модуль не нужен, оставьте его выключенным. URL должен вести на сервис, "
-                "совместимый с его HTTP-контрактом из README.",
+                "совместимый с его HTTP-контрактом из README."
+            )
+            await callback.message.edit_text(
+                chunks[0],
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
             )
+            for chunk in chunks[1:]:
+                await callback.message.answer(chunk)
 
     async def show_mcp(self, callback: CallbackQuery) -> None:
         await self.show_mcp_page(callback, 0)
@@ -1030,6 +1486,10 @@ class ControlBot:
                     text="Промт: задан" if row["system_prompt"].strip() else "Задать промт",
                     callback_data=f"bot:prompt:{row['bot_id']}",
                 ),
+                InlineKeyboardButton(
+                    text="Настройки",
+                    callback_data=f"bot:settings:{row['bot_id']}",
+                ),
             ])
         navigation = []
         if page > 0:
@@ -1043,9 +1503,60 @@ class ControlBot:
             await callback.message.edit_text(
                 "Рабочие боты принимают запросы пользователей; управляющий бот ими не является. "
                 "Добавьте токен отдельного бота, затем разрешите свой user ID в ACL. "
-                "Нажмите на существующего бота, чтобы включить или выключить его.",
+                "Кнопка «Настройки» управляет reply и статусными сообщениями; «Промт» задаёт "
+                "инструкцию для ответов каждого рабочего бота.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
             )
+
+    async def show_bot_settings(self, callback: CallbackQuery, bot_id: str) -> None:
+        row = self.db.execute(
+            """SELECT username,status_chat_id,startup_message,shutdown_message,
+            reply_to_message,triggers_json FROM bots WHERE bot_id=?""",
+            (bot_id,),
+        ).fetchone()
+        if row is None:
+            await callback.answer("Рабочий бот не найден", show_alert=True)
+            return
+        name = f"@{row['username']}" if row["username"] else bot_id
+        try:
+            triggers = validate_bot_triggers(json.loads(row["triggers_json"] or "[]"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            triggers = []
+        text = (
+            f"Настройки рабочего бота {name}\n\n"
+            f"Ответ реплаем: {'включён' if row['reply_to_message'] else 'выключен'}\n"
+            f"Чат статусных сообщений: {row['status_chat_id'] or 'не задан'}\n"
+            f"Шаблон запуска: {'задан' if row['startup_message'] else 'пустой'}\n"
+            f"Шаблон остановки: {'задан' if row['shutdown_message'] else 'пустой'}\n\n"
+            f"Триггеры: {json.dumps(triggers, ensure_ascii=False)}\n\n"
+            "В шаблонах доступны {bot_name}, {username}, {id}, {timestamp}, {reason}. "
+            "Для группового чата добавьте бота и укажите его числовой chat_id."
+        )
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text=f"Reply: {'выключить' if row['reply_to_message'] else 'включить'}",
+                callback_data=f"bot:reply:{bot_id}",
+            )],
+            [InlineKeyboardButton(
+                text="Изменить chat_id уведомлений",
+                callback_data=f"bot:setting:status-chat:{bot_id}",
+            )],
+            [InlineKeyboardButton(
+                text="Шаблон запуска",
+                callback_data=f"bot:setting:startup:{bot_id}",
+            )],
+            [InlineKeyboardButton(
+                text="Шаблон остановки",
+                callback_data=f"bot:setting:shutdown:{bot_id}",
+            )],
+            [InlineKeyboardButton(
+                text="Настроить триггеры модулей",
+                callback_data=f"bot:triggers:{bot_id}",
+            )],
+            [InlineKeyboardButton(text="Назад к ботам", callback_data="menu:bots")],
+        ])
+        if callback.message:
+            await callback.message.edit_text(text, reply_markup=keyboard)
 
     async def show_presets(self, callback: CallbackQuery) -> None:
         rows = self.db.execute(
@@ -1079,6 +1590,55 @@ class ControlBot:
         if callback.message:
             await callback.message.edit_text("Администраторы и granular permissions:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
+    async def begin_endpoint_setup(
+        self, callback: CallbackQuery, state: FSMContext, slot: str
+    ) -> None:
+        row = self.db.execute(
+            "SELECT * FROM ai_endpoints WHERE slot=?", (slot,)
+        ).fetchone()
+        if row:
+            defaults = {
+                "host": row["host"],
+                "port": int(row["port"]),
+                "base_path": row["base_path"],
+                "model": row["model_name"],
+                "api_key": self.secrets.decrypt(row["api_key_enc"]) if row["api_key_enc"] else "",
+                "timeout_sec": float(row["timeout_sec"]),
+                "max_retries": int(row["max_retries"]),
+                "allow_fallback": bool(row["allow_fallback"]),
+                "enabled": bool(row["enabled"]),
+            }
+        else:
+            parsed = urlsplit(self.settings.llama_base_url)
+            defaults = {
+                "host": f"{parsed.scheme or 'http'}://{parsed.hostname or '127.0.0.1'}",
+                "port": parsed.port or 9912,
+                "base_path": "/v1",
+                "model": self.settings.llama_model,
+                "api_key": "",
+                "timeout_sec": float(self.settings.llama_timeout_sec),
+                "max_retries": 1,
+                "allow_fallback": False,
+                "enabled": True,
+            }
+        await state.clear()
+        await state.update_data(endpoint_slot=slot, **defaults)
+        await state.set_state(EndpointWizard.host)
+        if callback.message:
+            await callback.message.edit_text(
+                f"Настройка {slot}. Применённые сейчас параметры:\n"
+                f"Host: {defaults['host']}\nPort: {defaults['port']}\n"
+                f"Base path: {defaults['base_path']}\nModel: {defaults['model']}\n"
+                f"API key: {mask_secret(defaults['api_key'])}\n"
+                f"Timeout: {defaults['timeout_sec']} s · retries: {defaults['max_retries']}\n"
+                f"Fallback: {'on' if defaults['allow_fallback'] else 'off'} · "
+                f"enabled: {'yes' if defaults['enabled'] else 'no'}\n\n"
+                "Отправляйте '-' на шаге, чтобы оставить показанное значение.\n"
+                "Введите host без порта, например http://127.0.0.1. "
+                "llama-server запускается отдельно; этот бот только подключается к нему.",
+                reply_markup=back(),
+            )
+
     async def endpoint_host(self, message: Message, state: FSMContext) -> None:
         if not message.from_user or not (
             self.permitted(message.from_user.id, "can_edit_endpoints")
@@ -1088,19 +1648,22 @@ class ControlBot:
             await message.answer("Недостаточно прав.")
             return
         host = (message.text or "").strip()
-        if not host or any(char.isspace() for char in host):
+        data = await state.get_data()
+        if host == "-":
+            host = data["host"]
+        if not host or any(char.isspace() for char in host) or "/" in host.split("://")[-1]:
             await message.answer("Некорректный host. Попробуйте ещё раз.", reply_markup=back())
             return
         await state.update_data(host=host)
         await state.set_state(EndpointWizard.port)
         await message.answer(
-            "Введите порт числом от 1 до 65535. Для локального llama.cpp обычно "
-            "9912. Не добавляйте порт в адрес из предыдущего шага."
+            f"Введите port 1–65535 (сейчас {data['port']}) или '-' чтобы оставить."
         )
 
     async def endpoint_port(self, message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
         try:
-            port = int(message.text or "")
+            port = data["port"] if (message.text or "").strip() == "-" else int(message.text or "")
             if not 1 <= port <= 65535:
                 raise ValueError
         except ValueError:
@@ -1109,22 +1672,24 @@ class ControlBot:
         await state.update_data(port=port)
         await state.set_state(EndpointWizard.model)
         await message.answer(
-            "Введите имя модели, которое принимает ваш сервер OpenAI-совместимого API. "
-            "Для llama.cpp это обычно имя из параметра --alias; если alias не задан, "
-            "укажите значение, которое сервер ожидает в поле model."
+            f"Введите model ID (сейчас {data['model']}) или '-' чтобы оставить. "
+            "Он должен совпадать с именем, которое принимает OpenAI-compatible API."
         )
 
     async def endpoint_model(self, message: Message, state: FSMContext) -> None:
         model = (message.text or "").strip()
+        data = await state.get_data()
+        if model == "-":
+            model = data["model"]
         if not model:
             await message.answer("Имя модели не может быть пустым.")
             return
         await state.update_data(model=model)
         await state.set_state(EndpointWizard.api_key)
         await message.answer(
-            "Введите API key для этого AI-сервера. Для локального llama.cpp без "
-            "авторизации отправьте дефис (-). Введённое сообщение будет удалено, "
-            "ключ сохранится зашифрованным и в меню будет показана только маска."
+            "Введите API key. Сообщение удалится, ключ сохранится зашифрованным. "
+            "Отправьте '-' чтобы оставить текущий ключ, 'clear' чтобы очистить; "
+            "для нового локального сервера без ключа отправьте 'clear'."
         )
 
     async def endpoint_key(self, message: Message, state: FSMContext) -> None:
@@ -1143,27 +1708,127 @@ class ControlBot:
             await message.delete()
         except TelegramAPIError:
             logger.info("Could not remove the incoming endpoint key message")
-        key = "" if key == "-" else key
-        host = data["host"]
-        if "://" in host:
-            scheme, host = host.split("://", 1)
-            host = f"{scheme}://{host}"
-        else:
-            host = f"http://{host}"
-        endpoint = EndpointConfig(
-            host=host, port=data["port"], model_name=data["model"], api_key=key,
-            base_path="/v1", timeout_sec=90,
-        )
-        data["endpoint_slot"] = data.get("endpoint_slot", "llm_main")
-        await state.update_data(endpoint=endpoint.model_dump(), endpoint_slot=data["endpoint_slot"])
+        if key.casefold() == "clear":
+            key = ""
+        elif key == "-":
+            key = data.get("api_key", "")
+        await state.update_data(api_key=key)
+        await state.set_state(EndpointWizard.base_path)
         await message.answer(
-            f"Ключ: {mask_secret(key)}. Проверить соединение перед применением? "
-            "Проверка отправит запрос к адресу и модели выше. Если сервер ещё не запущен, "
-            "можно сохранить без теста.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="Проверить и сохранить", callback_data="endpoint:apply:test"),
-                InlineKeyboardButton(text="Сохранить без теста", callback_data="endpoint:apply:save"),
-            ], [InlineKeyboardButton(text="Отмена", callback_data="cancel")]]),
+            f"Base path сейчас {data['base_path']}. Введите новое значение (обычно /v1) "
+            "или '-' чтобы оставить."
+        )
+
+    async def endpoint_base_path(self, message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        value = (message.text or "").strip()
+        if value == "-":
+            value = data["base_path"]
+        if not value.startswith("/") or "?" in value or "#" in value or "\\" in value:
+            await message.answer("Base path должен начинаться с / и не содержать query/fragment.")
+            return
+        await state.update_data(base_path=value)
+        await state.set_state(EndpointWizard.timeout_sec)
+        await message.answer(f"Timeout в секундах (сейчас {data['timeout_sec']}) или '-'.")
+
+    async def endpoint_timeout(self, message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        try:
+            value = data["timeout_sec"] if (message.text or "").strip() == "-" else float(message.text or "")
+            if not 0 < value <= 600:
+                raise ValueError
+        except ValueError:
+            await message.answer("Timeout должен быть числом больше 0 и не больше 600 секунд.")
+            return
+        await state.update_data(timeout_sec=value)
+        await state.set_state(EndpointWizard.max_retries)
+        await message.answer(f"Число повторов 0–5 (сейчас {data['max_retries']}) или '-'.")
+
+    async def endpoint_retries(self, message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        try:
+            value = data["max_retries"] if (message.text or "").strip() == "-" else int(message.text or "")
+            if not 0 <= value <= 5:
+                raise ValueError
+        except ValueError:
+            await message.answer("Число повторов должно быть целым от 0 до 5.")
+            return
+        await state.update_data(max_retries=value)
+        await state.set_state(EndpointWizard.allow_fallback)
+        await message.answer(
+            f"Разрешить fallback при ошибке (сейчас {'yes' if data['allow_fallback'] else 'no'})? "
+            "Ответьте yes/no или '-'."
+        )
+
+    async def endpoint_fallback(self, message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        value = (message.text or "").strip().casefold()
+        if value == "-":
+            enabled = data["allow_fallback"]
+        elif value in {"yes", "да", "on", "true"}:
+            enabled = True
+        elif value in {"no", "нет", "off", "false"}:
+            enabled = False
+        else:
+            await message.answer("Ответьте yes/no или '-'.")
+            return
+        await state.update_data(allow_fallback=enabled)
+        await state.set_state(EndpointWizard.enabled)
+        await message.answer(
+            f"Оставить endpoint включённым (сейчас {'yes' if data['enabled'] else 'no'})? "
+            "Ответьте yes/no или '-'."
+        )
+
+    async def endpoint_enabled(self, message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        value = (message.text or "").strip().casefold()
+        if value == "-":
+            enabled = data["enabled"]
+        elif value in {"yes", "да", "on", "true"}:
+            enabled = True
+        elif value in {"no", "нет", "off", "false"}:
+            enabled = False
+        else:
+            await message.answer("Ответьте yes/no или '-'.")
+            return
+        data["enabled"] = enabled
+        try:
+            endpoint = EndpointConfig(
+                host=data["host"] if "://" in data["host"] else f"http://{data['host']}",
+                port=data["port"],
+                base_path=data["base_path"],
+                model_name=data["model"],
+                api_key=data["api_key"],
+                timeout_sec=data["timeout_sec"],
+                max_retries=data["max_retries"],
+                allow_fallback=data["allow_fallback"],
+                enabled=enabled,
+            )
+        except ValueError as exc:
+            await message.answer(f"Параметры endpoint некорректны: {exc}")
+            return
+        await state.update_data(endpoint=endpoint.model_dump())
+        summary = (
+            f"{endpoint.base_url}\nmodel={endpoint.model_name}; timeout={endpoint.timeout_sec}s; "
+            f"retries={endpoint.max_retries}; fallback={endpoint.allow_fallback}; "
+            f"enabled={endpoint.enabled}; key={mask_secret(endpoint.api_key)}"
+        )
+        buttons = []
+        if endpoint.enabled:
+            buttons.append(InlineKeyboardButton(
+                text="Проверить /models и сохранить",
+                callback_data="endpoint:apply:test",
+            ))
+        buttons.append(InlineKeyboardButton(
+            text="Сохранить без проверки",
+            callback_data="endpoint:apply:save",
+        ))
+        await message.answer(
+            f"Проверьте параметры, которые будут применены:\n{summary}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                buttons,
+                [InlineKeyboardButton(text="Отмена", callback_data="cancel")],
+            ]),
         )
 
     async def mcp_server_id(self, message: Message, state: FSMContext) -> None:
@@ -1502,21 +2167,97 @@ class ControlBot:
             await message.answer("Недостаточно прав.")
             return
         endpoint = (message.text or "").strip()
-        if endpoint != "-" and not endpoint.startswith(("http://", "https://")):
-            await message.answer("Нужен HTTP(S) URL или '-'.")
+        data = await state.get_data()
+        module_id = str(data.get("module_id", ""))
+        if endpoint == "-":
+            endpoint = str(data.get("module_current_endpoint", ""))
+            enabled = bool(data.get("module_current_enabled", False))
+        elif endpoint.casefold() == "builtin":
+            if module_id not in {"memory", "media_docs"}:
+                await message.answer("Встроенный режим доступен только для memory и media_docs.")
+                return
+            endpoint = ""
+            enabled = True
+        elif endpoint.casefold() == "off":
+            endpoint = ""
+            enabled = False
+        elif not endpoint.startswith(("http://", "https://")):
+            await message.answer("Нужен HTTP(S) URL, '-', 'builtin' или 'off'.")
             return
-        await state.update_data(module_endpoint="" if endpoint == "-" else endpoint, module_enabled=endpoint != "-")
+        else:
+            enabled = True
+        await state.update_data(
+            module_endpoint=endpoint,
+            module_enabled=enabled,
+        )
         await state.set_state(ModuleWizard.api_key)
-        await message.answer("Введите API key адаптера или '-' если ключ не нужен.")
+        await message.answer(
+            "Введите API key адаптера или '-' если ключ не нужен. Сообщение с ключом "
+            "будет удалено после получения."
+        )
 
     async def module_api_key(self, message: Message, state: FSMContext) -> None:
+        if not message.from_user or not (
+            self.permitted(message.from_user.id, "can_edit_endpoints")
+            and self.permitted(message.from_user.id, "can_edit_ai_keys")
+        ):
+            await state.clear()
+            await message.answer("Недостаточно прав.")
+            return
         try:
             await message.delete()
         except TelegramAPIError:
             logger.info("Could not remove the incoming module API key message")
-        await state.update_data(module_api_key="" if (message.text or "").strip() == "-" else (message.text or "").strip())
+        data = await state.get_data()
+        key = (message.text or "").strip()
+        if key == "-":
+            key = str(data.get("module_current_api_key", ""))
+        elif key.casefold() == "clear":
+            key = ""
+        await state.update_data(module_api_key=key)
         await state.set_state(ModuleWizard.config)
-        await message.answer("Введите JSON config (например {\"timeout_sec\":30}) или '{}'.")
+        module_data = await state.get_data()
+        module_id = module_data.get("module_id")
+        examples = {
+            "memory": (
+                '{"provider":"builtin","memory_scope":"chat","ttl_days":90,'
+                '"max_entries":1000,"max_results":3,"min_match_tokens":1,'
+                '"summarize_enabled":false}'
+            ),
+            "media_docs": (
+                '{"provider":"openai_compatible","model_name":"vision-model",'
+                '"timeout_sec":90,"max_retries":1,"max_file_bytes":26214400,'
+                '"processing_mode":"auto","vision_detail":"auto",'
+                '"chunk_chars":3000,"chunk_overlap_chars":0}'
+            ),
+            "stt": (
+                '{"provider":"openai_compatible","model_name":"whisper-1",'
+                '"timeout_sec":90,"max_retries":1,"max_file_bytes":26214400}'
+            ),
+            "tts": (
+                '{"provider":"openai_compatible","model_name":"tts-1",'
+                '"voice":"alloy","response_format":"mp3","timeout_sec":90}'
+            ),
+            "image_gen": (
+                '{"provider":"openai_compatible","model_name":"image-model",'
+                '"size":"1024x1024","quality":"standard","timeout_sec":120}'
+            ),
+        }
+        example = (
+            '{"provider":"builtin"}'
+            if not module_data.get("module_endpoint") and module_id in {"memory", "media_docs"}
+            else examples.get(str(module_id), "{}")
+        )
+        await message.answer(
+            "Текущие параметры: "
+            f"<code>{json.dumps(_redact_config(module_data.get('module_current_config', {})), ensure_ascii=False)}</code>\n"
+            "Отправьте полный JSON object с изменёнными полями; '-' оставляет текущий JSON "
+            "без изменений, '{}' возвращает значения по умолчанию. Поля проверяются при сохранении.\n"
+            "API key уже был обработан отдельно; пустое поле не отключает auth backend.\n"
+            "Пример для этого модуля:\n"
+            f"<code>{example}</code>",
+            parse_mode="HTML",
+        )
 
     async def module_config(self, message: Message, state: FSMContext) -> None:
         if not message.from_user or not (
@@ -1526,14 +2267,20 @@ class ControlBot:
             await state.clear()
             await message.answer("Недостаточно прав.")
             return
-        try:
-            module_config = json.loads(message.text or "")
-            if not isinstance(module_config, dict):
-                raise ValueError
-        except (json.JSONDecodeError, ValueError):
-            await message.answer("Config должен быть JSON object.")
-            return
         data = await state.get_data()
+        raw_config = (message.text or "").strip()
+        if raw_config == "-":
+            module_config = data.get("module_current_config", {})
+        else:
+            try:
+                module_config = json.loads(raw_config)
+                if not isinstance(module_config, dict):
+                    raise ValueError
+            except (json.JSONDecodeError, ValueError):
+                await message.answer("Config должен быть JSON object или '-'.")
+                return
+        if not data.get("module_endpoint") and data.get("module_id") in {"memory", "media_docs"}:
+            module_config.setdefault("provider", "builtin")
         payload = {
             "endpoint": data["module_endpoint"],
             "api_key": data["module_api_key"],
@@ -1551,8 +2298,37 @@ class ControlBot:
         except httpx.HTTPError:
             await message.answer("Не удалось сохранить конфигурацию модуля.")
             return
+        applied_row = self.db.execute(
+            """SELECT endpoint,api_key_enc,config_json,enabled FROM module_settings
+            WHERE module_id=?""",
+            (data["module_id"],),
+        ).fetchone()
+        if applied_row:
+            try:
+                applied_config = json.loads(applied_row["config_json"] or "{}")
+            except json.JSONDecodeError:
+                applied_config = {"config_error": "invalid JSON"}
+            applied_endpoint = applied_row["endpoint"]
+            applied_key = (
+                self.secrets.decrypt(applied_row["api_key_enc"])
+                if applied_row["api_key_enc"] else ""
+            )
+            applied_enabled = bool(applied_row["enabled"])
+        else:
+            applied_config = module_config
+            applied_endpoint = payload["endpoint"]
+            applied_key = payload["api_key"]
+            applied_enabled = payload["enabled"]
         await state.clear()
-        await message.answer("Конфигурация модуля сохранена.", reply_markup=menu())
+        await message.answer(
+            "Конфигурация модуля применена:\n"
+            f"module={data['module_id']}; enabled={'yes' if applied_enabled else 'no'}; "
+            f"provider={applied_config.get('provider', 'default')}; "
+            f"URL={_display_url(applied_endpoint) if applied_endpoint else '(built-in / unset)'}; "
+            f"key={mask_secret(applied_key)}\n"
+            f"options={json.dumps(_redact_config(applied_config), ensure_ascii=False)}",
+            reply_markup=menu(),
+        )
 
     async def add_bot_token(self, message: Message, state: FSMContext) -> None:
         if not message.from_user or not self.permitted(message.from_user.id, "can_manage_bots"):
@@ -1630,6 +2406,133 @@ class ControlBot:
             reply_markup=menu(),
         )
 
+    async def set_bot_status_chat(self, message: Message, state: FSMContext) -> None:
+        if not message.from_user or not self.permitted(message.from_user.id, "can_manage_bots"):
+            await state.clear()
+            await message.answer("Недостаточно прав.")
+            return
+        data = await state.get_data()
+        bot_id = data.get("lifecycle_bot_id")
+        try:
+            chat_id = int((message.text or "").strip())
+        except ValueError:
+            await message.answer("Введите целочисленный chat_id или 0 для отключения уведомлений.")
+            return
+        cursor = self.db.execute(
+            """UPDATE bots SET status_chat_id=?,updated_at=CURRENT_TIMESTAMP
+            WHERE bot_id=?""",
+            (chat_id, bot_id),
+        )
+        if cursor.rowcount == 0:
+            await state.clear()
+            await message.answer("Рабочий бот не найден. Откройте настройки заново.")
+            return
+        bump_config_version(self.db)
+        self.db.commit()
+        await state.clear()
+        await message.answer(
+            "Чат статусных сообщений сохранён. Значение 0 отключает сообщения запуска и остановки.",
+            reply_markup=menu(),
+        )
+
+    async def set_bot_startup_message(self, message: Message, state: FSMContext) -> None:
+        await self._save_bot_lifecycle_template(message, state, "startup_message")
+
+    async def set_bot_shutdown_message(self, message: Message, state: FSMContext) -> None:
+        await self._save_bot_lifecycle_template(message, state, "shutdown_message")
+
+    async def set_bot_triggers(self, message: Message, state: FSMContext) -> None:
+        if not message.from_user or not self.permitted(message.from_user.id, "can_manage_bots"):
+            await state.clear()
+            await message.answer("Недостаточно прав.")
+            return
+        data = await state.get_data()
+        bot_id = data.get("trigger_bot_id")
+        raw = (message.text or "").strip()
+        if raw == "-":
+            triggers = []
+        else:
+            try:
+                triggers = validate_bot_triggers(json.loads(raw))
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                await message.answer(
+                    f"Триггеры не сохранены: {exc}\n"
+                    "Отправьте JSON-массив правил или '-' чтобы отключить все."
+                )
+                return
+        cursor = self.db.execute(
+            """UPDATE bots SET triggers_json=?,updated_at=CURRENT_TIMESTAMP
+            WHERE bot_id=?""",
+            (json.dumps(triggers, ensure_ascii=False), bot_id),
+        )
+        if cursor.rowcount == 0:
+            await state.clear()
+            await message.answer("Рабочий бот не найден. Откройте настройки заново.")
+            return
+        bump_config_version(self.db)
+        self.db.commit()
+        await state.clear()
+        applied = json.dumps(triggers, ensure_ascii=False)
+        await message.answer(
+            f"Триггеры применены без перезапуска:\n{applied}",
+            reply_markup=menu(),
+        )
+
+    async def _save_bot_lifecycle_template(
+        self,
+        message: Message,
+        state: FSMContext,
+        field: str,
+    ) -> None:
+        if not message.from_user or not self.permitted(message.from_user.id, "can_manage_bots"):
+            await state.clear()
+            await message.answer("Недостаточно прав.")
+            return
+        data = await state.get_data()
+        bot_id = data.get("lifecycle_bot_id")
+        template = (message.text or "").strip()
+        if template == "-":
+            template = ""
+        if len(template) > 1000:
+            await message.answer("Шаблон не должен превышать 1000 символов.")
+            return
+        supported = {
+            "bot_name", "username", "bot_username", "id", "bot_id",
+            "timestamp", "time", "reason",
+        }
+        placeholders = re.findall(r"\{([^{}]+)\}", template)
+        remainder = re.sub(
+            r"\{(?:bot_name|username|bot_username|id|bot_id|timestamp|time|reason)\}",
+            "",
+            template,
+        )
+        if set(placeholders) - supported or "{" in remainder or "}" in remainder:
+            await message.answer(
+                "Неизвестная переменная. Используйте {bot_name}, {username}, {id}, "
+                "{timestamp}, {reason} или их legacy-алиасы."
+            )
+            return
+        if field not in {"startup_message", "shutdown_message"}:
+            await state.clear()
+            await message.answer("Неизвестная настройка сообщения.")
+            return
+        cursor = self.db.execute(
+            f"UPDATE bots SET {field}=?,updated_at=CURRENT_TIMESTAMP WHERE bot_id=?",
+            (template, bot_id),
+        )
+        if cursor.rowcount == 0:
+            await state.clear()
+            await message.answer("Рабочий бот не найден. Откройте настройки заново.")
+            return
+        bump_config_version(self.db)
+        self.db.commit()
+        await state.clear()
+        label = "запуска" if field == "startup_message" else "остановки"
+        await message.answer(
+            f"Шаблон {label} сохранён. Введите '-' вместо текста, чтобы отключить сообщение.",
+            reply_markup=menu(),
+        )
+
     async def add_acl_entry(self, message: Message, state: FSMContext) -> None:
         if not message.from_user or not self.permitted(message.from_user.id, "can_edit_acl"):
             await state.clear()
@@ -1675,6 +2578,7 @@ class ControlBot:
             return
         log_dir = self.settings.base_data_dir / "bots" / bot_id
         log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "shutdown.request").unlink(missing_ok=True)
         log_handle = (log_dir / "bot.log").open("a", encoding="utf-8")
         previous = self.worker_logs.pop(bot_id, None)
         if previous:
@@ -1691,12 +2595,18 @@ class ControlBot:
     def _stop_worker(self, bot_id: str) -> None:
         process = self.processes.pop(bot_id, None)
         if process and process.poll() is None:
-            process.terminate()
+            marker = self.settings.base_data_dir / "bots" / bot_id / "shutdown.request"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
         log_handle = self.worker_logs.pop(bot_id, None)
         if log_handle:
             log_handle.close()

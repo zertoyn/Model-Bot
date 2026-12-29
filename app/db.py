@@ -7,6 +7,10 @@ CONTROL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS bots (
   bot_id TEXT PRIMARY KEY, token_enc TEXT NOT NULL, username TEXT,
   system_prompt TEXT NOT NULL DEFAULT '',
+  triggers_json TEXT NOT NULL DEFAULT '[]',
+  status_chat_id INTEGER NOT NULL DEFAULT 0,
+  startup_message TEXT NOT NULL DEFAULT '',
+  shutdown_message TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS ai_endpoints (
@@ -43,6 +47,11 @@ CREATE TABLE IF NOT EXISTS module_settings (
   api_key_enc TEXT NOT NULL DEFAULT '', config_json TEXT NOT NULL DEFAULT '{}',
   enabled INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS busting_config (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  config_json TEXT NOT NULL DEFAULT '{"enabled":false,"profiles":[]}',
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS bot_mcp_permissions (
   bot_id TEXT NOT NULL, server_id TEXT NOT NULL, allowlist TEXT NOT NULL DEFAULT '[]',
   denylist TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(bot_id,server_id)
@@ -74,6 +83,14 @@ CREATE TABLE IF NOT EXISTS acl_audit_log (
 CREATE TABLE IF NOT EXISTS system_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO system_meta(key,value) VALUES ('config_version','0');
 INSERT OR IGNORE INTO system_meta(key,value) VALUES ('default_policy','deny');
+INSERT OR IGNORE INTO system_meta(key,value) VALUES (
+  'group_role_mapping',
+  '{"member":"member","administrator":"admin","creator":"creator","restricted":"member","left":"member","kicked":"member","unknown":"member"}'
+);
+INSERT OR IGNORE INTO system_meta(key,value) VALUES (
+  'group_role_settings',
+  '{"enabled":true,"default_role":"member","unknown_status_fallback":"member"}'
+);
 CREATE TABLE IF NOT EXISTS mcp_search_cache (
   cache_key TEXT PRIMARY KEY, result_json TEXT NOT NULL, expires_at REAL NOT NULL
 );
@@ -87,6 +104,28 @@ CREATE TABLE IF NOT EXISTS jobs (
   payload_json TEXT NOT NULL, result_json TEXT, error_text TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS memory_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bot_id TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  chat_id INTEGER NOT NULL,
+  query TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_scope
+ON memory_entries(bot_id,user_id,id DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_chat_scope
+ON memory_entries(bot_id,user_id,chat_id,id DESC);
+CREATE TABLE IF NOT EXISTS memory_summaries (
+  bot_id TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  chat_id INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  last_entry_id INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(bot_id,user_id,chat_id)
 );
 """
 
@@ -146,6 +185,34 @@ def migrate(control_path: Path, jobs_path: Path) -> None:
                 "UPDATE system_meta SET value=CAST(value AS INTEGER)+1 WHERE key='config_version'"
             )
             db.execute("INSERT INTO schema_migrations(version) VALUES(6)")
+        lifecycle_columns = {row["name"] for row in db.execute("PRAGMA table_info(bots)")}
+        for name, declaration in (
+            ("status_chat_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("startup_message", "TEXT NOT NULL DEFAULT ''"),
+            ("shutdown_message", "TEXT NOT NULL DEFAULT ''"),
+            ("reply_to_message", "INTEGER NOT NULL DEFAULT 1"),
+        ):
+            if name not in lifecycle_columns:
+                db.execute(f"ALTER TABLE bots ADD COLUMN {name} {declaration}")
+        db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES(7)")
+        db.execute(
+            "INSERT OR IGNORE INTO system_meta(key,value) VALUES('group_role_mapping',?)",
+            ('{"member":"member","administrator":"admin","creator":"creator","restricted":"member","left":"member","kicked":"member","unknown":"member"}',),
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO system_meta(key,value) VALUES('group_role_settings',?)",
+            ('{"enabled":true,"default_role":"member","unknown_status_fallback":"member"}',),
+        )
+        db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES(8)")
+        trigger_columns = {row["name"] for row in db.execute("PRAGMA table_info(bots)")}
+        if "triggers_json" not in trigger_columns:
+            db.execute("ALTER TABLE bots ADD COLUMN triggers_json TEXT NOT NULL DEFAULT '[]'")
+        db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES(9)")
+        db.execute(
+            """INSERT OR IGNORE INTO busting_config(id,config_json)
+            VALUES(1,'{"enabled":false,"profiles":[]}')"""
+        )
+        db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES(10)")
     with connect(jobs_path) as db:
         db.executescript(JOBS_SCHEMA)
         db.execute(

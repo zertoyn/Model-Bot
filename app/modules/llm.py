@@ -7,7 +7,7 @@ import httpx
 from app.models import EndpointConfig
 
 
-async def chat(config: EndpointConfig, messages: list[dict[str, str]]) -> str:
+async def chat(config: EndpointConfig, messages: list[dict[str, Any]]) -> str:
     if not config.enabled:
         raise RuntimeError("LLM endpoint is disabled")
     headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
@@ -25,6 +25,12 @@ async def chat(config: EndpointConfig, messages: list[dict[str, str]]) -> str:
         content = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise RuntimeError("LLM endpoint returned an invalid completion response") from exc
+    if isinstance(content, list):
+        content = "\n".join(
+            item["text"]
+            for item in content
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        )
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("LLM endpoint returned empty completion text")
     return content

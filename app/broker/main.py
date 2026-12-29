@@ -14,9 +14,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.config import Settings
+from app.busting.config import BustingConfig
 from app.db import bump_config_version, migrate
 from app.models import EndpointConfig, JobRequest, JobResponse
 from app.modules.mcp.sanitize import sanitize_output
+from app.modules.config import validate_module_config
 from app.security import SecretBox, mask_secret
 from app.broker.runtime import BrokerRuntime
 
@@ -37,7 +39,7 @@ class MCPServerInput(BaseModel):
 
 
 class SearchConfigInput(BaseModel):
-    engine: Literal["searxng", "tavily", "brave", "duckduckgo", "custom_http"] = "duckduckgo"
+    engine: Literal["searxng", "tavily", "brave", "duckduckgo", "bing", "custom_http"] = "duckduckgo"
     base_url: str = ""
     endpoint: str = ""
     api_key: str = ""
@@ -48,6 +50,10 @@ class SearchConfigInput(BaseModel):
     blocked_domains: list[str] = Field(default_factory=list)
     cache_ttl_sec: int = Field(default=300, ge=0, le=86400)
     enabled: bool = False
+
+
+class EndpointDiscoveryInput(EndpointConfig):
+    model_name: str = "model-discovery"
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -99,6 +105,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health() -> dict[str, Any]:
         return runtime.health()
 
+    @app.get("/admin/busting")
+    async def get_busting(_: Any = auth) -> dict[str, Any]:
+        return {
+            "config": runtime.busting.public_config(),
+            "status": runtime.busting.status(runtime.queue.qsize()),
+            "config_version": runtime.current_config_version(),
+        }
+
+    @app.put("/admin/busting")
+    async def save_busting(value: BustingConfig, _: Any = auth) -> dict[str, Any]:
+        version = await runtime.save_busting_config(value)
+        return {
+            "config": runtime.busting.public_config(),
+            "status": runtime.busting.status(runtime.queue.qsize()),
+            "config_version": version,
+        }
+
     @app.post("/v1/jobs", response_model=JobResponse, status_code=202)
     async def submit_job(payload: JobRequest, _: Any = auth) -> dict[str, Any]:
         try:
@@ -137,6 +160,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(502, "Endpoint connection test failed") from exc
         version = runtime.save_endpoint(slot, endpoint)
         return {"slot": slot, "config_version": version, "api_key": mask_secret(endpoint.api_key)}
+
+    @app.post("/admin/endpoints/discover")
+    async def discover_endpoint_models(
+        endpoint: EndpointDiscoveryInput,
+        _: Any = auth,
+    ) -> dict[str, list[str]]:
+        headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
+        try:
+            async with httpx.AsyncClient(timeout=endpoint.timeout_sec) as client:
+                response = await client.get(
+                    f"{endpoint.base_url}/models",
+                    headers=headers,
+                )
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                502,
+                f"Model listing endpoint returned HTTP {exc.response.status_code}.",
+            ) from exc
+        except (httpx.RequestError, ValueError) as exc:
+            raise HTTPException(
+                502,
+                "Could not read models. Verify the endpoint address and that its server is running.",
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise HTTPException(502, "Endpoint returned an invalid models response.")
+        models = sorted({
+            item["id"].strip()
+            for item in payload["data"]
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item["id"].strip()
+        }, key=str.casefold)
+        return {"models": models}
 
     @app.get("/admin/endpoints/{slot}")
     async def read_endpoint(slot: str, _: Any = auth) -> dict[str, Any]:
@@ -284,7 +342,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def configure_search(value: SearchConfigInput, _: Any = auth) -> dict[str, int]:
         if value.enabled:
             required_url = value.base_url if value.engine == "searxng" else value.endpoint
-            if value.engine != "duckduckgo" and not required_url.startswith(("http://", "https://")):
+            if value.engine not in {"duckduckgo", "bing"} and not required_url.startswith(("http://", "https://")):
                 raise HTTPException(422, "Selected search engine requires an HTTP(S) URL")
         runtime.control_db.execute(
             """INSERT INTO mcp_search_config
@@ -316,17 +374,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if module_id not in supported:
             raise HTTPException(404, "Unknown configurable module")
         endpoint = str(value.get("endpoint", "")).strip()
-        if bool(value.get("enabled", False)) and not endpoint.startswith(("http://", "https://")):
-            raise HTTPException(422, "Enabled module requires an HTTP(S) adapter endpoint")
         module_config = value.get("config", {})
         if not isinstance(module_config, dict):
             raise HTTPException(422, "config must be an object")
+        enabled = value.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise HTTPException(422, "enabled must be a boolean")
         try:
-            timeout_sec = float(module_config.get("timeout_sec", 30))
+            module_config = validate_module_config(module_id, module_config)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        provider = str(module_config.get("provider", "http"))
+        endpoint_required = provider not in {"builtin", "llama_cpp"}
+        if module_id == "media_docs" and provider == "openai_compatible" and not endpoint:
+            endpoint_required = False
+        if enabled and endpoint_required and not endpoint.startswith(
+            ("http://", "https://")
+        ):
+            raise HTTPException(422, "Enabled module requires an HTTP(S) endpoint")
+        if (
+            enabled
+            and provider == "openai_compatible"
+            and not str(module_config.get("model_name", "")).strip()
+            and module_id != "media_docs"
+        ):
+            raise HTTPException(422, "OpenAI-compatible modules require config.model_name")
+        if enabled and provider == "builtin" and module_id not in {"memory", "media_docs"}:
+            raise HTTPException(422, "The built-in provider is only available for memory and media_docs")
+        try:
+            module_config["timeout_sec"] = float(module_config.get("timeout_sec", 30))
         except (TypeError, ValueError) as exc:
             raise HTTPException(422, "timeout_sec must be numeric") from exc
-        if not 0 < timeout_sec <= 600:
-            raise HTTPException(422, "timeout_sec must be between 0 and 600 seconds")
+        try:
+            module_config = validate_module_config(module_id, module_config)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         runtime.control_db.execute(
             """INSERT INTO module_settings(module_id,endpoint,api_key_enc,config_json,enabled,updated_at)
             VALUES(?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(module_id) DO UPDATE SET
@@ -335,7 +417,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             updated_at=CURRENT_TIMESTAMP""",
             (
                 module_id, endpoint, secret_box.encrypt(str(value.get("api_key", ""))),
-                json.dumps(module_config), int(bool(value.get("enabled", False))),
+                json.dumps(module_config), int(enabled),
             ),
         )
         version = bump_config_version(runtime.control_db)
@@ -343,7 +425,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         runtime.reload_config()
         return {
             "module_id": module_id,
-            "enabled": bool(value.get("enabled", False)),
+            "enabled": enabled,
             "api_key": mask_secret(str(value.get("api_key", ""))),
             "config_version": version,
         }

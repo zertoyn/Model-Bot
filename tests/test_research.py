@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
@@ -16,6 +17,7 @@ from app.modules.mcp.research import (
     parse_search_result_rows,
 )
 from app.modules.mcp.gateway import MCPGateway
+from app.modules.mcp.search import SearchAdapter, _DuckDuckGoHTMLParser
 from app.security import SecretBox
 from app.broker import runtime as runtime_module
 
@@ -63,6 +65,91 @@ def test_search_results_parse_urls_and_reject_non_web_links():
             "snippet": "asyncio documentation",
         }
     ]
+
+
+def test_duckduckgo_parser_handles_attribute_order_and_redirect_urls():
+    parser = _DuckDuckGoHTMLParser(5)
+    parser.feed(
+        '<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.test%2Fasyncio" '
+        'class="result__a">Official <b>asyncio</b> docs</a>'
+        '<a class="result__snippet">Async <em>documentation</em> &amp; examples</a>'
+    )
+    parser.close()
+
+    assert parser.results == [
+        {
+            "title": "Official asyncio docs",
+            "url": "https://docs.example.test/asyncio",
+            "snippet": "Async documentation & examples",
+        }
+    ]
+
+
+def test_bing_rss_search_parses_and_limits_verified_web_links(monkeypatch):
+    xml = b"""<?xml version="1.0"?>
+    <rss><channel>
+      <item><title>Official &amp; useful</title><link>https://docs.example.test/a</link>
+        <description>&lt;b&gt;Documentation&lt;/b&gt; &amp; examples</description></item>
+      <item><title>Second result</title><link>https://docs.example.test/b</link>
+        <description>Second page</description></item>
+    </channel></rss>"""
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def get(self, url, *, params, headers):
+            assert url == "https://www.bing.com/search"
+            assert params == {
+                "q": "asyncio",
+                "format": "rss",
+                "setlang": "en",
+                "adlt": "strict",
+            }
+            assert headers["Accept"] == "application/rss+xml, application/xml"
+            return SimpleNamespace(
+                content=xml,
+                raise_for_status=lambda: None,
+            )
+
+    monkeypatch.setattr("app.modules.mcp.search.httpx.Client", FakeClient)
+
+    results = SearchAdapter._bing_rss("asyncio", 1, "en", True)
+
+    assert results == [{
+        "title": "Official & useful",
+        "url": "https://docs.example.test/a",
+        "snippet": "Documentation & examples",
+    }]
+
+
+@pytest.mark.asyncio
+async def test_bing_search_adapter_filters_non_web_results(monkeypatch):
+    async def fake_to_thread(function, *args):
+        return [
+            {"title": "Good", "url": "https://docs.example.test/a", "snippet": "docs"},
+            {"title": "Unsafe", "url": "javascript:alert(1)", "snippet": ""},
+        ]
+
+    monkeypatch.setattr("app.modules.mcp.search.asyncio.to_thread", fake_to_thread)
+
+    results = await SearchAdapter({
+        "enabled": True,
+        "engine": "bing",
+        "max_results": 5,
+    }).search("asyncio")
+
+    assert results == [{
+        "title": "Good",
+        "url": "https://docs.example.test/a",
+        "snippet": "docs",
+    }]
 
 
 def test_structured_search_results_reject_invalid_and_duplicate_urls():
@@ -278,6 +365,220 @@ async def test_web_research_uses_configured_search_provider(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_web_research_uses_wikipedia_when_mcp_returns_no_results(tmp_path, monkeypatch):
+    runtime = build_runtime(tmp_path)
+    runtime.control_db.execute(
+        """UPDATE mcp_servers SET tools_json=?,enabled=1
+        WHERE server_id='duckduckgo'""",
+        (json.dumps([{"name": "search"}, {"name": "fetch_content"}]),),
+    )
+    runtime.control_db.execute(
+        """INSERT INTO bot_mcp_permissions(bot_id,server_id,allowlist,denylist)
+        VALUES('worker-wiki','duckduckgo','["search","fetch_content"]','[]')"""
+    )
+    runtime.control_db.commit()
+    runtime.save_endpoint(
+        "llm_main",
+        EndpointConfig(
+            host="http://127.0.0.1",
+            port=9912,
+            model_name="test-model",
+            enabled=True,
+        ),
+    )
+    calls = []
+    searched = []
+
+    async def fake_search(self, query):
+        assert query == "Что такое asyncio?"
+        searched.append(self.config["engine"])
+        if self.config["engine"] == "bing":
+            return []
+        assert self.config["engine"] == "wikipedia"
+        return [{
+            "title": "asyncio",
+            "url": "https://ru.wikipedia.org/wiki/asyncio",
+            "snippet": "Документация и описание asyncio",
+        }]
+
+    async def fake_call_tool(self, server_id, tool, arguments, *, bot_id):
+        calls.append(tool)
+        if tool == "search":
+            return json.dumps({
+                "structuredContent": {"result": "No results were found for your search query."}
+            })
+        return json.dumps({
+            "structuredContent": {
+                "result": (
+                    "asyncio is a Python library for writing concurrent code using "
+                    "async and await syntax. "
+                ) * 5
+            }
+        })
+
+    async def fake_chat(config, messages):
+        return '{"relevant":[1]}'
+
+    monkeypatch.setattr(runtime_module.SearchAdapter, "search", fake_search)
+    monkeypatch.setattr(MCPGateway, "call_tool", fake_call_tool)
+    monkeypatch.setattr(runtime_module, "chat", fake_chat)
+    request = JobRequest(
+        bot_id="worker-wiki",
+        chat_id=1,
+        user_id=1,
+        steps=[JobStep(module="web_research", params={"query": "Что такое asyncio?"})],
+    )
+    runtime.submit(request)
+    result = await runtime.execute(request)
+
+    assert result["research_verified"] is True
+    assert result["research_sources"][0]["url"] == "https://ru.wikipedia.org/wiki/asyncio"
+    assert calls == ["search", "fetch_content"]
+    assert searched == ["bing", "wikipedia"]
+    runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_web_research_uses_bing_when_duckduckgo_returns_no_results(tmp_path, monkeypatch):
+    runtime = build_runtime(tmp_path)
+    runtime.control_db.execute(
+        """UPDATE mcp_servers SET tools_json=?,enabled=1
+        WHERE server_id='duckduckgo'""",
+        (json.dumps([{"name": "search"}, {"name": "fetch_content"}]),),
+    )
+    runtime.control_db.execute(
+        """INSERT INTO bot_mcp_permissions(bot_id,server_id,allowlist,denylist)
+        VALUES('worker-bing','duckduckgo','["search","fetch_content"]','[]')"""
+    )
+    runtime.control_db.commit()
+    runtime.save_endpoint(
+        "llm_main",
+        EndpointConfig(host="http://127.0.0.1", port=9912, model_name="test-model", enabled=True),
+    )
+    calls = []
+
+    async def fake_search(self, query):
+        calls.append(self.config["engine"])
+        if self.config["engine"] == "bing":
+            return [{
+                "title": "asyncio docs",
+                "url": "https://docs.example.test/asyncio",
+                "snippet": "Official asyncio docs",
+            }]
+        return []
+
+    async def fake_call_tool(self, server_id, tool, arguments, *, bot_id):
+        if tool == "search":
+            return json.dumps({
+                "structuredContent": {"result": "No results were found."}
+            })
+        return json.dumps({
+            "structuredContent": {
+                "result": ("asyncio provides asynchronous I/O for Python. " * 10)
+            }
+        })
+
+    async def fake_chat(config, messages):
+        return '{"relevant":[1]}'
+
+    monkeypatch.setattr(runtime_module.SearchAdapter, "search", fake_search)
+    monkeypatch.setattr(MCPGateway, "call_tool", fake_call_tool)
+    monkeypatch.setattr(runtime_module, "chat", fake_chat)
+    request = JobRequest(
+        bot_id="worker-bing",
+        chat_id=1,
+        user_id=1,
+        steps=[JobStep(module="web_research", params={"query": "asyncio"})],
+    )
+    runtime.submit(request)
+    result = await runtime.execute(request)
+
+    assert result["research_verified"] is True
+    assert result["research_sources"] == [{
+        "title": "asyncio docs",
+        "url": "https://docs.example.test/asyncio",
+    }]
+    assert calls == ["bing"]
+    runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_web_research_refines_query_after_unrelated_pages_are_rejected(
+    tmp_path, monkeypatch
+):
+    runtime = build_runtime(tmp_path)
+    runtime.control_db.execute(
+        """UPDATE mcp_servers SET tools_json=?,enabled=1
+        WHERE server_id='duckduckgo'""",
+        (json.dumps([{"name": "search"}, {"name": "fetch_content"}]),),
+    )
+    runtime.control_db.execute(
+        """INSERT INTO bot_mcp_permissions(bot_id,server_id,allowlist,denylist)
+        VALUES('worker-refine','duckduckgo','["search","fetch_content"]','[]')"""
+    )
+    runtime.control_db.commit()
+    runtime.save_endpoint(
+        "llm_main",
+        EndpointConfig(host="http://127.0.0.1", port=9912, model_name="test-model", enabled=True),
+    )
+    original_query = "What does Python asyncio provide?"
+    refined_query = "Python asyncio official documentation"
+    rewriter_output = "Python asyncio documentation overview"
+    search_queries = []
+    irrelevant_url = "https://grammar.example.test/do-does"
+    relevant_url = "https://docs.example.test/asyncio"
+
+    async def fake_search(self, query):
+        assert self.config["engine"] == "bing"
+        search_queries.append(query)
+        url = irrelevant_url if query == original_query else relevant_url
+        return [{"title": "Search result", "url": url, "snippet": "Result"}]
+
+    async def fake_call_tool(self, server_id, tool, arguments, *, bot_id):
+        if tool == "search":
+            return json.dumps({
+                "structuredContent": {"result": "No results were found."}
+            })
+        content = (
+            "English grammar explains the present-tense forms of the verb do. " * 8
+            if arguments["url"] == irrelevant_url
+            else "asyncio is a library to write concurrent code using async and await. " * 8
+        )
+        return json.dumps({"structuredContent": {"result": content}})
+
+    chat_calls = []
+
+    async def fake_chat(config, messages):
+        system_prompt = messages[0]["content"]
+        chat_calls.append(system_prompt)
+        if "Ты агент веб-поиска" in system_prompt:
+            return rewriter_output
+        source_url = json.loads(messages[1]["content"])["sources"][0]["url"]
+        return '{"relevant":[1]}' if source_url == relevant_url else '{"relevant":[]}'
+
+    monkeypatch.setattr(runtime_module.SearchAdapter, "search", fake_search)
+    monkeypatch.setattr(MCPGateway, "call_tool", fake_call_tool)
+    monkeypatch.setattr(runtime_module, "chat", fake_chat)
+    request = JobRequest(
+        bot_id="worker-refine",
+        chat_id=1,
+        user_id=1,
+        steps=[JobStep(module="web_research", params={"query": original_query})],
+    )
+    runtime.submit(request)
+    result = await runtime.execute(request)
+
+    assert result["research_verified"] is True
+    assert result["research_sources"] == [{
+        "title": "Search result",
+        "url": relevant_url,
+    }]
+    assert search_queries == [original_query, refined_query]
+    assert len(chat_calls) == 3
+    runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_web_research_falls_back_to_duckduckgo_when_configured_search_is_empty(
     tmp_path, monkeypatch
 ):
@@ -308,9 +609,6 @@ async def test_web_research_falls_back_to_duckduckgo_when_configured_search_is_e
         ),
     )
 
-    async def empty_search(self, query):
-        return []
-
     calls = []
 
     async def fake_call_tool(self, server_id, tool, arguments, *, bot_id):
@@ -337,9 +635,13 @@ async def test_web_research_falls_back_to_duckduckgo_when_configured_search_is_e
     async def fake_chat(config, messages):
         return '{"relevant":[1]}'
 
-    monkeypatch.setattr(runtime_module.SearchAdapter, "search", empty_search)
     monkeypatch.setattr(MCPGateway, "call_tool", fake_call_tool)
     monkeypatch.setattr(runtime_module, "chat", fake_chat)
+
+    async def no_wikipedia(self, query):
+        return []
+
+    monkeypatch.setattr(runtime_module.SearchAdapter, "search", no_wikipedia)
     request = JobRequest(
         bot_id="worker-fallback",
         chat_id=1,
@@ -383,8 +685,12 @@ async def test_web_research_does_not_answer_from_llm_when_no_sources_are_verifie
             return "Python asyncio official documentation"
         raise AssertionError("The LLM must not invent an answer without verified pages.")
 
+    async def no_wikipedia(self, query):
+        return []
+
     monkeypatch.setattr(MCPGateway, "call_tool", fake_call_tool)
     monkeypatch.setattr(runtime_module, "chat", fake_chat)
+    monkeypatch.setattr(runtime_module.SearchAdapter, "search", no_wikipedia)
     request = JobRequest(
         bot_id="worker-2",
         chat_id=1,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hmac
 import ipaddress
 import json
@@ -10,6 +12,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -20,12 +23,21 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.config import Settings
+from app.busting.config import BustingConfig, detect_start_script_defaults
 from app.db import bump_config_version, connect, migrate
 from app.models import EndpointConfig
+from app.acl.engine import (
+    DEFAULT_ROLE_MAPPING,
+    DEFAULT_ROLE_SETTINGS,
+    validate_role_mapping,
+    validate_role_settings,
+)
+from app.modules.config import validate_module_config
 from app.security import SecretBox
+from app.triggers import validate_bot_triggers
 
 logger = logging.getLogger(__name__)
 security = HTTPBasic(auto_error=False)
@@ -41,8 +53,50 @@ class PromptUpdate(BaseModel):
     system_prompt: str = Field(max_length=3500)
 
 
+class BotLifecycleUpdate(BaseModel):
+    status_chat_id: int = 0
+    startup_message: str = Field(default="", max_length=1000)
+    shutdown_message: str = Field(default="", max_length=1000)
+    reply_to_message: bool = True
+
+    @field_validator("startup_message", "shutdown_message")
+    @classmethod
+    def validate_template(cls, value: str) -> str:
+        supported = {
+            "bot_name", "username", "bot_username", "id", "bot_id",
+            "timestamp", "time", "reason",
+        }
+        placeholders = re.findall(r"\{([^{}]+)\}", value)
+        unknown = sorted(set(placeholders) - supported)
+        remainder = re.sub(
+            r"\{(?:bot_name|username|bot_username|id|bot_id|timestamp|time|reason)\}",
+            "",
+            value,
+        )
+        if unknown or "{" in remainder or "}" in remainder:
+            raise ValueError(
+                "Templates support {bot_name}, {username}, {id}, {timestamp}, and {reason} "
+                "(legacy aliases: {bot_username}, {bot_id}, {time})"
+            )
+        return value
+
+
+class BotTriggersUpdate(BaseModel):
+    triggers: list[dict[str, str]] = Field(default_factory=list, max_length=20)
+
+    @field_validator("triggers")
+    @classmethod
+    def validate_triggers(cls, value: list[dict[str, str]]) -> list[dict[str, str]]:
+        return validate_bot_triggers(value)
+
+
 class EnabledUpdate(BaseModel):
     enabled: bool
+
+
+class BustingScriptUpload(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content_base64: str = Field(min_length=1, max_length=88000)
 
 
 class ACLUpdate(BaseModel):
@@ -70,7 +124,7 @@ class MCPServerUpdate(BaseModel):
 
 
 class MCPSearchUpdate(BaseModel):
-    engine: Literal["searxng", "tavily", "brave", "duckduckgo", "custom_http"] = "duckduckgo"
+    engine: Literal["searxng", "tavily", "brave", "duckduckgo", "bing", "custom_http"] = "duckduckgo"
     base_url: str = ""
     endpoint: str = ""
     api_key: str = ""
@@ -88,6 +142,42 @@ class ModuleUpdate(BaseModel):
     api_key: str = ""
     enabled: bool = False
     config: dict[str, Any] = Field(default_factory=dict)
+
+
+class LlamaRuntimeUpdate(BaseModel):
+    auto_start: bool = False
+    server_exe: str = Field(default=r".\llama-server.exe", max_length=1000)
+    model_path: str = Field(default=r".\models\model.gguf", max_length=1000)
+    mmproj_path: str = Field(default="", max_length=1000)
+    mmproj_auto: bool = False
+    port: int = Field(default=9912, ge=1, le=65535)
+    context_size: int = Field(default=8192, ge=512, le=131072)
+
+    @field_validator("server_exe", "model_path", "mmproj_path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        if any(char in value for char in "\r\n\""):
+            raise ValueError("Paths cannot contain quotes or line breaks")
+        return value.strip()
+
+
+class EndpointDiscoveryUpdate(EndpointConfig):
+    model_name: str = "model-discovery"
+
+
+class GroupRoleMappingUpdate(BaseModel):
+    mapping: dict[str, str]
+    enabled: bool = True
+    default_role: Literal["member"] = "member"
+    unknown_status_fallback: Literal["member"] = "member"
+
+    @field_validator("mapping")
+    @classmethod
+    def validate_mapping(cls, value: dict[str, str]) -> dict[str, str]:
+        try:
+            return validate_role_mapping(value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class MCPPermissionUpdate(BaseModel):
@@ -212,6 +302,42 @@ def _decode_json(value: str | None) -> Any:
         return value
 
 
+def _read_project_env(path: Path) -> tuple[list[str], dict[str, str]]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+    values: dict[str, str] = {}
+    for line in lines:
+        match = re.match(r"^\s*([^#=]+?)\s*=(.*)$", line)
+        if not match:
+            continue
+        name, value = match.group(1).strip(), match.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        values[name] = value
+    return lines, values
+
+
+def _update_project_env(path: Path, updates: dict[str, str]) -> None:
+    lines, _ = _read_project_env(path)
+    for name, value in updates.items():
+        if any(char in value for char in "\r\n\""):
+            raise ValueError(f"{name} cannot contain quotes or line breaks")
+        pattern = re.compile(r"^\s*" + re.escape(name) + r"\s*=")
+        replacement = f"{name}={value}"
+        for index, line in enumerate(lines):
+            if pattern.match(line):
+                lines[index] = replacement
+                break
+        else:
+            lines.append(replacement)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
 def _safe_config(value: Any) -> Any:
     if isinstance(value, dict):
         return {
@@ -284,7 +410,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return HTMLResponse("Forbidden", status_code=403)
             if not peer_ip.is_loopback and peer_ip not in lan_network:
                 return HTMLResponse("Forbidden", status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     async def require_auth(
         request: Request,
@@ -348,22 +477,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except psutil.AccessDenied as exc:
                 raise HTTPException(status_code=403, detail="Permission denied stopping worker process.") from exc
         processes = list(to_stop.values())
-        for process in reversed(processes):
-            try:
-                process.terminate()
-            except psutil.NoSuchProcess:
-                continue
-            except psutil.AccessDenied as exc:
-                raise HTTPException(status_code=403, detail="Permission denied stopping worker process.") from exc
-        _, alive = psutil.wait_procs(processes, timeout=5)
-        for process in alive:
-            try:
-                process.kill()
-            except psutil.NoSuchProcess:
-                continue
-            except psutil.AccessDenied as exc:
-                raise HTTPException(status_code=403, detail="Permission denied stopping worker process.") from exc
-        _, alive = psutil.wait_procs(alive, timeout=2)
+        marker = settings.base_data_dir / "bots" / bot_id / "shutdown.request"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("dashboard requested graceful shutdown", encoding="utf-8")
+        try:
+            _, alive = psutil.wait_procs(processes, timeout=8)
+            for process in alive:
+                try:
+                    process.terminate()
+                except psutil.NoSuchProcess:
+                    continue
+                except psutil.AccessDenied as exc:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Permission denied stopping worker process.",
+                    ) from exc
+            _, alive = psutil.wait_procs(alive, timeout=3)
+            for process in alive:
+                try:
+                    process.kill()
+                except psutil.NoSuchProcess:
+                    continue
+                except psutil.AccessDenied as exc:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Permission denied stopping worker process.",
+                    ) from exc
+            _, alive = psutil.wait_procs(alive, timeout=2)
+        finally:
+            marker.unlink(missing_ok=True)
         if alive:
             raise HTTPException(status_code=500, detail="Worker process did not stop.")
         return True
@@ -386,6 +528,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 response.raise_for_status()
                 return response
+        except httpx.HTTPStatusError as exc:
+            try:
+                body = exc.response.json()
+            except ValueError:
+                body = {}
+            detail = body.get("detail") if isinstance(body, dict) else None
+            if not isinstance(detail, str) or not detail.strip():
+                detail = f"Broker returned HTTP {exc.response.status_code}."
+            raise HTTPException(
+                status_code=exc.response.status_code,
+                detail=detail[:500],
+            ) from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise HTTPException(status_code=503, detail=f"Broker request failed: {type(exc).__name__}") from exc
 
@@ -460,6 +614,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """SELECT COUNT(*) FROM jobs
                 WHERE status='failed' AND created_at >= datetime('now','-1 day')"""
             ).fetchone()[0]
+            memory_stats = jobs_db.execute(
+                """SELECT
+                (SELECT COUNT(*) FROM memory_entries) AS entries,
+                (SELECT COUNT(*) FROM memory_summaries) AS summaries,
+                (SELECT MAX(created_at) FROM memory_entries) AS latest_entry_at"""
+            ).fetchone()
             config_version = control_db.execute(
                 "SELECT value FROM system_meta WHERE key='config_version'"
             ).fetchone()
@@ -471,7 +631,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     broker["details"] = response.json()
             except (httpx.HTTPError, ValueError):
                 broker = {"online": False, "status_code": None}
-            llama = await probe(f"{settings.llama_base_url.rstrip('/')}/health")
+            model_endpoint = control_db.execute(
+                """SELECT host,port,enabled FROM ai_endpoints
+                WHERE slot='llm_main'"""
+            ).fetchone()
+            if model_endpoint and model_endpoint["enabled"]:
+                model_host = str(model_endpoint["host"]).rstrip("/")
+                llama = await probe(
+                    f"{model_host}:{int(model_endpoint['port'])}/health"
+                )
+            else:
+                llama = {"online": False, "status_code": None}
             return {
                 "services": {
                     "dashboard": {"online": True},
@@ -496,6 +666,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "total": total_jobs,
                     "by_status": job_counts,
                     "failed_24h": failed_24h,
+                },
+                "memory": {
+                    "entries": memory_stats["entries"],
+                    "summaries": memory_stats["summaries"],
+                    "latest_entry_at": memory_stats["latest_entry_at"],
                 },
                 "queue_size": (
                     broker.get("details", {}).get("queue_size")
@@ -531,13 +706,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 })
             bots = []
             for row in control_db.execute(
-                "SELECT bot_id,username,enabled,system_prompt,updated_at FROM bots ORDER BY username,bot_id"
+                """SELECT bot_id,username,enabled,system_prompt,status_chat_id,
+                startup_message,shutdown_message,reply_to_message,triggers_json,updated_at
+                FROM bots ORDER BY username,bot_id"""
             ).fetchall():
+                try:
+                    triggers = validate_bot_triggers(json.loads(row["triggers_json"] or "[]"))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    logger.error("Invalid bot triggers in dashboard config bot_id=%s", row["bot_id"])
+                    triggers = []
                 bots.append({
                     "bot_id": row["bot_id"],
                     "username": row["username"] or "",
                     "enabled": bool(row["enabled"]),
                     "system_prompt": row["system_prompt"] or "",
+                    "status_chat_id": row["status_chat_id"],
+                    "startup_message": row["startup_message"] or "",
+                    "shutdown_message": row["shutdown_message"] or "",
+                    "reply_to_message": bool(row["reply_to_message"]),
+                    "triggers": triggers,
                     "updated_at": row["updated_at"],
                 })
             mcp_servers = []
@@ -623,6 +810,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     FROM group_members_cache ORDER BY group_chat_id,full_name LIMIT 500"""
                 ).fetchall()
             ]
+            mapping_row = control_db.execute(
+                "SELECT value FROM system_meta WHERE key='group_role_mapping'"
+            ).fetchone()
+            try:
+                group_role_mapping = validate_role_mapping(
+                    _decode_json(mapping_row["value"]) if mapping_row else DEFAULT_ROLE_MAPPING
+                )
+            except (TypeError, ValueError):
+                group_role_mapping = DEFAULT_ROLE_MAPPING
+            settings_row = control_db.execute(
+                "SELECT value FROM system_meta WHERE key='group_role_settings'"
+            ).fetchone()
+            try:
+                group_role_settings = validate_role_settings(
+                    _decode_json(settings_row["value"]) if settings_row else DEFAULT_ROLE_SETTINGS
+                )
+            except (TypeError, ValueError):
+                group_role_settings = DEFAULT_ROLE_SETTINGS
             acl_audit = [
                 dict(row) for row in control_db.execute(
                     """SELECT user_id,chat_id,decision,reason,created_at
@@ -638,6 +843,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "modules": modules,
                 "mcp_search": search_config,
                 "group_members": group_members,
+                "group_role_mapping": group_role_mapping,
+                "group_role_settings": group_role_settings,
                 "acl_audit": acl_audit,
                 "config_version": int(control_db.execute(
                     "SELECT value FROM system_meta WHERE key='config_version'"
@@ -646,6 +853,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             }
         finally:
             control_db.close()
+
+    @app.get("/api/busting")
+    async def busting_status(_: str = Depends(require_auth)) -> dict[str, Any]:
+        response = await broker_request("GET", "/admin/busting")
+        return response.json()
+
+    @app.post("/api/busting/scripts")
+    async def upload_busting_script(
+        update: BustingScriptUpload,
+        _: str = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        filename = Path(update.filename.replace("\\", "/")).name
+        suffix = Path(filename).suffix.lower()
+        if suffix not in {".bat", ".cmd"}:
+            raise HTTPException(status_code=400, detail="Choose a Windows .bat or .cmd start file.")
+        try:
+            content = base64.b64decode(update.content_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="The selected script could not be read.") from exc
+        if not content or len(content) > 64 * 1024:
+            raise HTTPException(status_code=413, detail="Start files must be between 1 byte and 64 KiB.")
+        if b"\0" in content:
+            raise HTTPException(status_code=400, detail="The selected file is not a text batch script.")
+
+        script_directory = settings.base_data_dir / "admin" / "busting-scripts"
+        script_directory.mkdir(parents=True, exist_ok=True)
+        script_path = script_directory / f"{uuid.uuid4().hex}{suffix}"
+        script_path.write_bytes(content)
+        if os.name != "nt":
+            script_path.chmod(0o600)
+        detected = detect_start_script_defaults(filename, content)
+        return {
+            "name": filename,
+            "start_script": str(script_path.resolve()),
+            "detected": detected,
+        }
+
+    @app.put("/api/busting")
+    async def save_busting(
+        update: BustingConfig,
+        _: str = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        response = await broker_request(
+            "PUT", "/admin/busting", payload=update.model_dump(), timeout=30
+        )
+        return response.json()
 
     @app.get("/api/jobs")
     async def recent_jobs(
@@ -715,6 +968,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             control_db.close()
 
+    @app.get("/api/llama-runtime")
+    async def llama_runtime(_: str = Depends(require_auth)) -> dict[str, Any]:
+        _, values = _read_project_env(PROJECT_ROOT / ".env")
+        return {
+            "auto_start": values.get("AUTO_START_LLAMA", "false").lower() == "true",
+            "server_exe": values.get("LLAMA_SERVER_EXE", r".\llama-server.exe"),
+            "model_path": values.get("LLAMA_MODEL_PATH", r".\models\model.gguf"),
+            "mmproj_path": values.get("LLAMA_MMPROJ_PATH", ""),
+            "mmproj_auto": values.get("LLAMA_MMPROJ_AUTO", "false").lower() == "true",
+            "port": int(values.get("LLAMA_PORT", "9912")),
+            "context_size": int(values.get("LLAMA_CTX_SIZE", "8192")),
+        }
+
+    @app.put("/api/llama-runtime")
+    async def save_llama_runtime(
+        update: LlamaRuntimeUpdate,
+        _: str = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        env_path = PROJECT_ROOT / ".env"
+        try:
+            _, current_values = _read_project_env(env_path)
+            previously_managed = current_values.get("AUTO_START_LLAMA", "false").lower() == "true"
+            _update_project_env(
+                env_path,
+                {
+                    "AUTO_START_LLAMA": str(update.auto_start).lower(),
+                    "LLAMA_SERVER_EXE": update.server_exe,
+                    "LLAMA_MODEL_PATH": update.model_path,
+                    "LLAMA_MMPROJ_PATH": update.mmproj_path,
+                    "LLAMA_MMPROJ_AUTO": str(update.mmproj_auto).lower(),
+                    "LLAMA_PORT": str(update.port),
+                    "LLAMA_CTX_SIZE": str(update.context_size),
+                },
+            )
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Could not save llama.cpp configuration.") from exc
+        control_db = open_control_db()
+        try:
+            version = bump_config_version(control_db)
+            control_db.commit()
+        finally:
+            control_db.close()
+        restart_required = previously_managed or update.auto_start
+        logger.info("Saved llama.cpp runtime configuration version=%s", version)
+        return {
+            "success": True,
+            "config_version": version,
+            "restart_required": restart_required,
+            "restart_command": (
+                (
+                    r".\scripts\start-model-bot.ps1 -Stop; "
+                    r".\scripts\start-model-bot.ps1"
+                )
+                if previously_managed and not update.auto_start
+                else (r".\scripts\start-model-bot.ps1" if restart_required else None)
+            ),
+        }
+
     @app.put("/api/endpoints/{slot}")
     async def save_endpoint(
         slot: str,
@@ -746,6 +1057,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
 
+    @app.post("/api/endpoints/{slot}/models")
+    async def discover_endpoint_models(
+        slot: str,
+        update: EndpointDiscoveryUpdate,
+        _: str = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        if slot not in {"llm_main", "llm_fallback", "memory_llm"}:
+            raise HTTPException(status_code=404, detail="Unknown endpoint slot.")
+        control_db = open_control_db()
+        try:
+            current = control_db.execute(
+                "SELECT api_key_enc FROM ai_endpoints WHERE slot=?", (slot,)
+            ).fetchone()
+            if not update.api_key and current and current["api_key_enc"]:
+                update = update.model_copy(
+                    update={"api_key": secret_box.decrypt(current["api_key_enc"])}
+                )
+        finally:
+            control_db.close()
+        response = await broker_request(
+            "POST",
+            "/admin/endpoints/discover",
+            payload=update.model_dump(mode="json"),
+            timeout=max(10, update.timeout_sec + 5),
+        )
+        return response.json()
+
     @app.post("/api/bots/{bot_id}/prompt")
     async def update_prompt(
         bot_id: str,
@@ -765,6 +1103,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             control_db.close()
         return {"success": True, "config_version": _config_version()}
+
+    @app.post("/api/bots/{bot_id}/lifecycle")
+    async def update_bot_lifecycle(
+        bot_id: str,
+        update: BotLifecycleUpdate,
+        _: str = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        control_db = open_control_db()
+        try:
+            cursor = control_db.execute(
+                """UPDATE bots SET status_chat_id=?,startup_message=?,shutdown_message=?,
+                reply_to_message=?,
+                updated_at=CURRENT_TIMESTAMP WHERE bot_id=?""",
+                (
+                    update.status_chat_id,
+                    update.startup_message.strip(),
+                    update.shutdown_message.strip(),
+                    int(update.reply_to_message),
+                    bot_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Worker bot not found.")
+            bump_config_version(control_db)
+            control_db.commit()
+        finally:
+            control_db.close()
+        return {"success": True, "config_version": _config_version()}
+
+    @app.post("/api/bots/{bot_id}/triggers")
+    async def update_bot_triggers(
+        bot_id: str,
+        update: BotTriggersUpdate,
+        _: str = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        control_db = open_control_db()
+        try:
+            cursor = control_db.execute(
+                "UPDATE bots SET triggers_json=?,updated_at=CURRENT_TIMESTAMP WHERE bot_id=?",
+                (json.dumps(update.triggers, ensure_ascii=False), bot_id),
+            )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Worker bot not found.")
+            version = bump_config_version(control_db)
+            control_db.commit()
+        finally:
+            control_db.close()
+        return {
+            "success": True,
+            "config_version": version,
+            "triggers": update.triggers,
+        }
 
     @app.post("/api/bots/{bot_id}/token")
     async def update_bot_token(
@@ -1001,6 +1391,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         update: ModuleUpdate,
         _: str = Depends(require_csrf),
     ) -> dict[str, Any]:
+        configured_base_url = update.config.pop("base_url", "")
+        if configured_base_url:
+            if update.endpoint and update.endpoint.rstrip("/") != configured_base_url.rstrip("/"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Use either endpoint or config.base_url; conflicting values were supplied.",
+                )
+            update.endpoint = configured_base_url
+        try:
+            update.config = validate_module_config(module_id, update.config)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not update.api_key:
             control_db = open_control_db()
             try:
@@ -1016,6 +1418,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "PUT", f"/admin/modules/{module_id}", payload=update.model_dump(), timeout=30
         )
         return response.json()
+
+    @app.put("/api/group-role-mapping")
+    async def update_group_role_mapping(
+        update: GroupRoleMappingUpdate,
+        _: str = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        control_db = open_control_db()
+        try:
+            control_db.execute(
+                "UPDATE system_meta SET value=? WHERE key='group_role_mapping'",
+                (json.dumps(update.mapping, sort_keys=True),),
+            )
+            role_settings = validate_role_settings(
+                {
+                    "enabled": update.enabled,
+                    "default_role": update.default_role,
+                    "unknown_status_fallback": update.unknown_status_fallback,
+                }
+            )
+            control_db.execute(
+                "UPDATE system_meta SET value=? WHERE key='group_role_settings'",
+                (json.dumps(role_settings, sort_keys=True),),
+            )
+            effective_mapping = update.mapping if update.enabled else DEFAULT_ROLE_MAPPING
+            for status, role in effective_mapping.items():
+                control_db.execute(
+                    "UPDATE group_members_cache SET role=? WHERE status=?",
+                    (role, status),
+                )
+            bump_config_version(control_db)
+            control_db.commit()
+        finally:
+            control_db.close()
+        return {"success": True, "config_version": _config_version()}
 
     @app.put("/api/trusted-groups")
     async def add_trusted_group(

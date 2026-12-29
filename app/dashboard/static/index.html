@@ -130,9 +130,11 @@
       <button class="active" data-page="overview">Обзор</button>
       <button data-page="bots">Telegram-боты</button>
       <button data-page="ai">ИИ и эндпоинты</button>
+      <button data-page="busting">Busting / VRAM</button>
       <button data-page="access">Доступ и ACL</button>
       <button data-page="mcp">MCP и поиск</button>
       <button data-page="jobs">Задачи и логи</button>
+      <button data-page="guide">Инструкции</button>
     </nav>
     <div class="sidebar-note">Защищённая локальная панель.<br>Не публикуйте её в интернет без HTTPS и ограничения доступа.</div>
   </aside>
@@ -148,13 +150,30 @@
   </main>
   <div id="toast" class="toast" hidden></div>
   <script>
+    class DashboardApiError extends Error {
+      constructor(method, path, status, detail) {
+        super(`${method} ${path} failed (HTTP ${status}): ${detail}`);
+        this.status = status;
+        this.path = path;
+      }
+    }
+    function dashboardApiBase() {
+      const configured = document.querySelector('meta[name="model-bot-api-base"]')?.content.trim();
+      if (configured) return configured.endsWith("/") ? configured : `${configured}/`;
+      const path = window.location.pathname;
+      if (path.endsWith("/")) return path;
+      const finalSegment = path.slice(path.lastIndexOf("/") + 1);
+      return finalSegment.includes(".") ? path.slice(0, path.lastIndexOf("/") + 1) || "/" : `${path}/`;
+    }
     const titles = {
       overview: ["Обзор системы", "Состояние сервисов и общая статистика"],
       bots: ["Telegram-боты", "Воркеры, промты и управление запуском"],
       ai: ["ИИ и эндпоинты", "Подключение llama.cpp и других OpenAI-совместимых API"],
+      busting: ["Busting — одна видеокарта", "Переключение моделей и очередь запросов во время загрузки"],
       access: ["Доступ и ACL", "Разрешённые и заблокированные пользователи и чаты"],
       mcp: ["MCP и поиск", "Подключённые инструменты и серверы"],
-      jobs: ["Задачи и логи", "История запросов, ошибки и журналы сервисов"]
+      jobs: ["Задачи и логи", "История запросов, ошибки и журналы сервисов"],
+      guide: ["Инструкции", "Параметры, ограничения модулей и диагностика"]
     };
     const state = { page: "overview", config: null, overview: null };
     const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({
@@ -175,11 +194,12 @@
         headers["Content-Type"] = "application/json";
         options.body = JSON.stringify(options.body);
       }
-      const response = await fetch(path, {...options, method, headers});
+      const requestUrl = new URL(path.replace(/^\/+/, ""), new URL(dashboardApiBase(), window.location.href));
+      const response = await fetch(requestUrl, {...options, method, headers});
       const text = await response.text();
       let data;
       try { data = text ? JSON.parse(text) : {}; } catch { data = {detail:text}; }
-      if (!response.ok) throw new Error(data.detail || `Ошибка HTTP ${response.status}`);
+      if (!response.ok) throw new DashboardApiError(method, requestUrl.pathname, response.status, data.detail || response.statusText);
       return data;
     }
     const badge = (online, label) => `<span class="badge ${online ? "online" : "offline"}">${esc(label || (online ? "Работает" : "Недоступен"))}</span>`;
@@ -202,9 +222,11 @@
         if (state.page === "overview") await showOverview(root);
         else if (state.page === "bots") await showBots(root);
         else if (state.page === "ai") await showAI(root);
+        else if (state.page === "busting") await showBusting(root);
         else if (state.page === "access") await showAccess(root);
         else if (state.page === "mcp") await showMCP(root);
-        else await showJobs(root);
+        else if (state.page === "jobs") await showJobs(root);
+        else await showGuide(root);
       } catch (error) {
         root.innerHTML = `<div class="panel error">Не удалось загрузить данные: ${esc(error.message)}</div>`;
       }
@@ -232,7 +254,7 @@
             <div class="service"><strong>Веб-панель</strong>${badge(true,"Работает")}</div>
             <div class="service"><strong>Inference Broker</strong>${badge(services.broker.online, services.broker.online ? `HTTP ${services.broker.status_code}` : "Недоступен")}</div>
             <div class="service"><strong>Telegram Control Bot</strong>${badge(services.control.online, services.control.online ? "Запущен" : "Остановлен")}</div>
-            <div class="service"><strong>llama.cpp</strong>${badge(services.llama.online, services.llama.online ? `HTTP ${services.llama.status_code}` : "Недоступен")}</div>
+            <div class="service"><strong>Основной AI endpoint</strong>${badge(services.llama.online, services.llama.online ? `HTTP ${services.llama.status_code}` : "Недоступен")}</div>
           </div>
           ${services.broker.details?.modules ? `<p class="hint">Модули Broker: ${Object.entries(services.broker.details.modules).map(([name,value])=>`${esc(name)} — ${esc(value)}`).join(" · ")}</p>` : ""}
         </div>
@@ -263,6 +285,24 @@
         ctx.fillStyle="#e9edf5"; ctx.fillText(String(entry[1]),barX+barMax+10,y+9);
       });
     }
+    const triggerModuleLabels = {
+      llm_main:"Обычный ответ ИИ",
+      web_research:"Поиск по сайтам",
+      mcp_search:"Поиск через MCP",
+      memory:"Умная память",
+      tts:"Озвучить текст",
+      image_gen:"Создать изображение"
+    };
+    function triggerRuleEditor(rule={}) {
+      const options=Object.entries(triggerModuleLabels).map(([module,label])=>
+        `<option value="${module}" ${rule.module===module?"selected":""}>${esc(label)} (${module})</option>`
+      ).join("");
+      return `<div class="form-grid" data-trigger-rule style="align-items:end">
+        <label>Слово в начале сообщения<input data-trigger-word maxlength="32" value="${esc(rule.trigger||"")}" placeholder="например: нарисуй"></label>
+        <label>Какой модуль вызвать<select data-trigger-module>${options}</select></label>
+        <button data-action="remove-trigger-rule">Удалить слово</button>
+      </div>`;
+    }
     async function showBots(root) {
       const config = await loadConfig();
       const workers = state.overview?.workers || (await api("/api/overview")).workers;
@@ -277,8 +317,24 @@
             ${button("Проверить и заменить токен","save-token:"+bot.bot_id,"primary")}
           </div>
           <label>Системный промт<textarea id="prompt-${esc(bot.bot_id)}" maxlength="3500" placeholder="Например: отвечай кратко и по-русски">${esc(bot.system_prompt)}</textarea></label>
-          <p class="hint">Токен хранится зашифрованным. Интерфейс его не показывает.</p>
+          <div class="form-grid" style="margin-top:12px">
+            <label>Чат для уведомлений<input id="status-chat-${esc(bot.bot_id)}" inputmode="numeric" value="${esc(bot.status_chat_id||"")}" placeholder="Ваш Telegram user ID или ID группы"></label>
+            <label>Сообщение при запуске<textarea id="startup-${esc(bot.bot_id)}" maxlength="1000" placeholder="Бот запущен и готов отвечать">${esc(bot.startup_message||"")}</textarea></label>
+            <label>Сообщение при остановке<textarea id="shutdown-${esc(bot.bot_id)}" maxlength="1000" placeholder="Бот отключается">${esc(bot.shutdown_message||"")}</textarea></label>
+            <div class="check"><input id="reply-${esc(bot.bot_id)}" type="checkbox" ${bot.reply_to_message?"checked":""}><label for="reply-${esc(bot.bot_id)}">Отвечать реплаем на исходное сообщение</label></div>
+          </div>
+          <p class="hint">Для уведомлений укажите чат, где этот бот уже запущен/добавлен. Пустой текст отключает соответствующее уведомление. Шаблоны понимают {bot_name}, {bot_username}, {bot_id}, {time}, {reason}. Токен хранится зашифрованным.</p>
           <div class="row" style="margin-top:11px">${button("Сохранить промт","save-prompt:"+bot.bot_id,"primary")}</div>
+          <div class="row" style="margin-top:8px">${button("Сохранить приветствие и уведомления","save-lifecycle:"+bot.bot_id)}</div>
+          <div class="item-card" data-trigger-bot="${esc(bot.bot_id)}" style="margin-top:14px">
+            <div class="section-head"><div><h3>Триггеры модулей</h3><span class="muted">Настройки только для этого бота</span></div></div>
+            <div data-trigger-rules>${(bot.triggers||[]).map(rule=>triggerRuleEditor(rule)).join("")}</div>
+            <div class="toolbar" style="margin-top:10px">
+              <button data-action="add-trigger-rule">Добавить слово</button>
+              ${button("Сохранить триггеры","save-triggers:"+bot.bot_id,"primary")}
+            </div>
+            <p class="hint">Триггер ищется в начале сообщения без учёта регистра. Пример: <code>нарисуй: кот в космосе</code> вызовет выбранный модуль, а текст после слова станет его запросом. Обычные текстовые триггеры: ИИ, веб-поиск, MCP, память, озвучка и генерация изображения. Настройка применяется без перезапуска.</p>
+          </div>
         </div>`;
       }).join("");
       root.innerHTML = `<div class="notice">Изменения промта применяются без перезапуска. Включение или отключение бота перезапускает Control Bot и все его воркеры.</div>
@@ -286,36 +342,155 @@
     }
     async function showAI(root) {
       const config = await loadConfig();
-      const endpoints = config.endpoints.map(endpoint => `
+      const overview = state.overview || await api("/api/overview");
+      state.overview = overview;
+      let llamaRuntime = null;
+      let llamaRuntimeUnavailable = false;
+      try {
+        llamaRuntime = await api("/api/llama-runtime");
+      } catch (error) {
+        if (!(error instanceof DashboardApiError) || error.status !== 404) throw error;
+        llamaRuntimeUnavailable = true;
+      }
+      const llamaPanel = llamaRuntimeUnavailable
+        ? `<div class="panel error"><h2>Параметры запуска llama.cpp</h2>
+          <p>API для настройки llama.cpp не найдено (${esc("/api/llama-runtime")}). Остальные настройки AI доступны ниже. Перезапустите Dashboard из текущей версии проекта командой <code>scripts\\restart-dashboard.ps1</code>. Если ошибка останется, проверьте, что сайт и API запущены из одной папки проекта.</p>
+        </div>`
+        : `<div class="panel">
+        <div class="section-head"><h2>llama.cpp: внешний сервер или автозапуск</h2><span class="muted">.env · config_version ${config.config_version}</span></div>
+        <div class="notice"><strong>Рекомендуемый внешний режим:</strong> если llama-server запущен отдельно, оставьте автозапуск выключенным. Платформа не запускает, не останавливает и не перезапускает внешний процесс. Укажите его фактические host, port, путь API и имя модели в эндпоинте <code>llm_main</code> ниже. Для vision внешний сервер нужно запустить с совместимыми GGUF и mmproj; панель только проверяет <code>/health</code>.</div>
+        <p class="hint">Пути к exe/GGUF, порт и параметры ниже используются только при включённом автозапуске. Автозапуск по умолчанию выключен. Для сервера на другом компьютере укажите его LAN-адрес, доступный машине с ботом.</p>
+        <div class="form-grid" data-llama-runtime>
+          <label>Путь к llama-server.exe<input data-managed-only name="server_exe" value="${esc(llamaRuntime.server_exe)}"></label>
+          <label>Путь к основной GGUF-модели<input data-managed-only name="model_path" value="${esc(llamaRuntime.model_path)}"></label>
+          <label>Путь к mmproj GGUF (vision)<input data-managed-only name="mmproj_path" value="${esc(llamaRuntime.mmproj_path)}" placeholder="пусто, если не используется"></label>
+          <label>Порт для автозапуска<input data-managed-only name="port" type="number" min="1" max="65535" value="${esc(llamaRuntime.port)}"></label>
+          <label>Размер контекста<input data-managed-only name="context_size" type="number" min="512" max="131072" value="${esc(llamaRuntime.context_size)}"></label>
+          <div class="check"><input name="auto_start" type="checkbox" ${llamaRuntime.auto_start?"checked":""}><label>Управлять запуском llama-server вместе с платформой</label></div>
+          <div class="check"><input data-managed-only name="mmproj_auto" type="checkbox" ${llamaRuntime.mmproj_auto?"checked":""}><label>Попросить llama.cpp автоматически выбрать mmproj</label></div>
+        </div><div class="toolbar" style="margin-top:12px">${button("Сохранить параметры llama.cpp","save-llama-runtime","primary")}</div>
+      </div>`;
+      const endpointValues = config.endpoints.length ? config.endpoints : [{
+        slot:"llm_main",enabled:true,base_url:"http://127.0.0.1:9912/v1",model_name:"",
+        has_api_key:false,timeout_sec:60,max_retries:1,allow_fallback:false
+      }];
+      const endpoints = endpointValues.map(endpoint => `
         <div class="endpoint" data-slot="${esc(endpoint.slot)}">
           <div class="section-head"><h3>${esc(endpoint.slot)}</h3>${endpoint.enabled?'<span class="badge online">Включён</span>':'<span class="badge disabled">Выключен</span>'}</div>
           <div class="form-grid">
             <label>Хост (без порта)<input name="host" value="${esc(endpoint.base_url ? new URL(endpoint.base_url).hostname : "127.0.0.1")}" placeholder="127.0.0.1"></label>
             <label>Порт<input name="port" type="number" min="1" max="65535" value="${esc(endpoint.base_url ? new URL(endpoint.base_url).port : "9912")}"></label>
             <label>Путь API<input name="base_path" value="${esc(endpoint.base_url ? new URL(endpoint.base_url).pathname.replace(/\/$/,"") : "/v1")}"></label>
-            <label>Название модели<input name="model_name" value="${esc(endpoint.model_name)}"></label>
+            <label>Название модели<input name="model_name" list="models-${esc(endpoint.slot)}" value="${esc(endpoint.model_name)}"><datalist id="models-${esc(endpoint.slot)}"></datalist></label>
             <label>API-ключ<input name="api_key" type="password" autocomplete="new-password" placeholder="${endpoint.has_api_key?"Оставьте пустым, чтобы не менять": "Не задан"}"></label>
             <label>Таймаут, секунд<input name="timeout_sec" type="number" min="1" max="600" value="${esc(endpoint.timeout_sec)}"></label>
             <label>Повторные попытки<input name="max_retries" type="number" min="0" max="5" value="${esc(endpoint.max_retries)}"></label>
             <div class="check"><input name="enabled" type="checkbox" ${endpoint.enabled?"checked":""}><label>Эндпоинт включён</label></div>
             <div class="check"><input name="allow_fallback" type="checkbox" ${endpoint.allow_fallback?"checked":""}><label>Разрешить fallback</label></div>
           </div>
+          <div class="toolbar" style="margin-top:13px">${button("Загрузить модели с сервера","discover-models:"+endpoint.slot)}</div>
           <div class="toolbar" style="margin-top:13px">${button("Проверить и сохранить","save-endpoint:"+endpoint.slot,"primary")}${button("Сохранить без проверки","save-endpoint-offline:"+endpoint.slot)}</div>
         </div>`).join("");
-      const modules = config.modules.map(module=>`<div class="item-card" data-module="${esc(module.module)}">
-        <div class="section-head"><h3>${esc(module.module)}</h3>${module.enabled?'<span class="badge online">Включён</span>':'<span class="badge disabled">Выключен</span>'}</div>
+      const modules = config.modules.map(module=>{
+        const providers = module.module==="media_docs"
+          ? ["builtin","openai_compatible","llama_cpp","http"]
+          : module.module==="memory"
+            ? ["builtin","http"]
+            : module.module==="image_gen"
+              ? ["stable_diffusion_webui","openai_compatible","http"]
+              : ["openai_compatible","http"];
+        const providerLabels = {
+          stable_diffusion_webui:"Stable Diffusion WebUI / Forge API",
+          openai_compatible:"OpenAI-compatible",
+          llama_cpp:"llama.cpp",
+          builtin:"Встроенный",
+          http:"Пользовательский HTTP"
+        };
+        const defaultProvider = module.config?.provider
+          || (module.module==="memory" && (!module.endpoint || ["/","/v1","/v1/"].includes(new URL(module.endpoint).pathname))
+            ? "builtin"
+            : module.module==="media_docs" && module.endpoint.endsWith("/chat/completions")
+              ? "openai_compatible" : "http");
+        const defaultModel = module.config?.model_name
+          || (module.module==="media_docs" && defaultProvider==="openai_compatible"
+            ? (config.endpoints.find(endpoint=>endpoint.slot==="llm_main")?.model_name||"") : "");
+        return `<div class="item-card" data-module="${esc(module.module)}">
+        ${(() => {
+          const help = {
+            memory:"Встроенная память хранит пары «вопрос — ответ» в SQLite и извлекает совпадения по ключевым словам, отдельно по bot_id и user_id. По умолчанию область — один чат; можно включить общий личный контекст пользователя. TTL по умолчанию 90 дней. Это keyword-RAG, не векторная память и не автоматическая суммаризация. /reset удаляет память пользователя для этого бота.",
+            media_docs:"Документы извлекаются локально и передаются текстом с чанками; изображения передаются vision endpoint. OCR-режим требует отдельного OCR HTTP backend. Для llama.cpp укажите Base URL /v1, модель GGUF с vision и загрузите mmproj при старте сервера.",
+            stt:"OpenAI-compatible использует /audio/transcriptions (например, Whisper-совместимый сервер). Нужен отдельный STT backend. Укажите модель, язык/подсказку, таймаут, retry и лимит файла.",
+            tts:"OpenAI-compatible использует /audio/speech. Нужен TTS backend; настройте модель, голос, формат и скорость в дополнительном JSON.",
+            image_gen:"Для вашей картинки.bat (Forge) выберите Stable Diffusion WebUI / Forge API. Он использует /sdapi/v1/txt2img и возвращает PNG; Base URL — http://127.0.0.1:7860 без /v1. OpenAI-compatible использует другой API. Таймаут ответа задаётся ниже (до 600 секунд)."
+          }[module.module];
+          return `<p class="hint">${help}</p>`;
+        })()}
+        <div class="section-head"><h3>${esc(module.module)}</h3>${(() => {
+          const health=overview.services.broker.details?.modules?.[module.module] || (module.enabled?"unknown":"disabled");
+          const cls=health==="online"?"online":health==="disabled"?"disabled":health==="degraded"?"warning":"offline";
+          const label={online:"Онлайн",disabled:"Выключен",degraded:"Снижен",error:"Ошибка",unknown:"Нет статуса"}[health]||health;
+          return `<span class="badge ${cls}">${esc(label)}</span>`;
+        })()}</div>
         <div class="form-grid">
-          <label>HTTP(S) endpoint<input name="endpoint" value="${esc(module.endpoint)}" placeholder="http://127.0.0.1:9000"></label>
+          <label>Тип подключения<select name="provider">${providers.map(x=>`<option value="${x}" ${defaultProvider===x?"selected":""}>${providerLabels[x]||x}</option>`).join("")}</select></label>
+          <label>Base URL<input name="endpoint" value="${esc(module.endpoint)}" placeholder="http://127.0.0.1:9912/v1"></label>
+          <label>Модель (OpenAI-compatible)<input name="model_name" value="${esc(defaultModel)}" placeholder="например, vision-model или whisper-1"></label>
+          <label>${module.module==="image_gen"?"Ожидание ответа генератора, секунд":"Ожидание ответа модуля, секунд"}<input name="timeout_sec" type="number" min="1" max="600" value="${esc(module.config?.timeout_sec||90)}"></label>
+          <label>Повторные попытки<input name="max_retries" type="number" min="0" max="5" value="${esc(module.config?.max_retries??1)}"></label>
+          <label>Лимит файла, байт<input name="max_file_bytes" type="number" min="1" max="26214400" value="${esc(module.config?.max_file_bytes||26214400)}"></label>
+          <label>Резервный backend<select name="fallback_backend"><option value="">Не использовать</option>${providers.filter(x=>x!=="builtin").map(x=>`<option value="${x}" ${module.config?.fallback_backend===x?"selected":""}>${x}</option>`).join("")}</select></label>
+          ${module.module==="image_gen"?`
+            <details class="wide" ${defaultProvider==="stable_diffusion_webui"?"open":""}>
+              <summary>Параметры генерации Stable Diffusion / Forge</summary>
+              <p class="hint">Для SDXL обычно подходят 1024×1024, 20 шагов и CFG 7. Модель/checkpoint выбирается в BAT через --ckpt; поле «Модель» выше можно оставить пустым.</p>
+              <div class="form-grid">
+                <label>Ширина<input name="width" type="number" min="64" max="2048" step="8" value="${esc(module.config?.width??1024)}"></label>
+                <label>Высота<input name="height" type="number" min="64" max="2048" step="8" value="${esc(module.config?.height??1024)}"></label>
+                <label>Шаги<input name="steps" type="number" min="1" max="150" value="${esc(module.config?.steps??20)}"></label>
+                <label>CFG scale<input name="cfg_scale" type="number" min="0" max="30" step="0.1" value="${esc(module.config?.cfg_scale??7)}"></label>
+                <label>Sampler<input name="sampler_name" value="${esc(module.config?.sampler_name||"Euler a")}"></label>
+                <label class="wide">Negative prompt<textarea name="negative_prompt" maxlength="12000">${esc(module.config?.negative_prompt||"")}</textarea></label>
+              </div>
+            </details>
+          `:""}
+          ${module.module==="media_docs"?`
+            <label>Максимум текста документа<input name="max_document_chars" type="number" min="1" max="100000" value="${esc(module.config?.max_document_chars||24000)}"></label>
+            <label>Размер чанка<input name="chunk_chars" type="number" min="256" max="12000" value="${esc(module.config?.chunk_chars||3000)}"></label>
+            <label>Перекрытие чанков, символов<input name="chunk_overlap_chars" type="number" min="0" max="2000" value="${esc(module.config?.chunk_overlap_chars??0)}"></label>
+            <label>Стратегия чанкинга<select name="chunk_strategy"><option value="paragraph" ${module.config?.chunk_strategy!=="fixed"?"selected":""}>Абзацы</option><option value="fixed" ${module.config?.chunk_strategy==="fixed"?"selected":""}>Фиксированный размер</option></select></label>
+            <label>Режим обработки<select name="processing_mode"><option value="auto" ${module.config?.processing_mode!=="text"&&module.config?.processing_mode!=="ocr"&&module.config?.processing_mode!=="vision"?"selected":""}>Авто: текст / vision</option><option value="text" ${module.config?.processing_mode==="text"?"selected":""}>Текст</option><option value="ocr" ${module.config?.processing_mode==="ocr"?"selected":""}>OCR (внешний HTTP backend)</option><option value="vision" ${module.config?.processing_mode==="vision"?"selected":""}>Vision</option></select></label>
+            <label>Vision detail<select name="vision_detail"><option value="auto" ${module.config?.vision_detail!=="low"&&module.config?.vision_detail!=="high"?"selected":""}>auto</option><option value="low" ${module.config?.vision_detail==="low"?"selected":""}>low</option><option value="high" ${module.config?.vision_detail==="high"?"selected":""}>high</option></select></label>
+            <label>Температура vision-модели<input name="temperature" type="number" min="0" max="2" step="0.1" value="${esc(module.config?.temperature??0.2)}"></label>
+            <label>Максимум токенов ответа<input name="max_tokens" type="number" min="1" max="32768" value="${esc(module.config?.max_tokens||1200)}"></label>
+            <label class="wide">Разрешённые расширения (через запятую)<input name="allowed_extensions" value="${esc((module.config?.allowed_extensions||[".pdf",".docx",".html",".htm",".txt",".md",".csv",".json",".xml",".log",".py",".yaml",".yml",".toml",".ini",".jpg",".jpeg",".png",".webp",".gif"]).join(", "))}"></label>
+            <label class="wide">Разрешённые MIME-типы (через запятую)<input name="allowed_mime_types" value="${esc((module.config?.allowed_mime_types||["application/pdf","application/vnd.openxmlformats-officedocument.wordprocessingml.document","application/json","application/xml","application/x-yaml","application/x-python-code","text/csv","text/html","text/markdown","text/plain","text/xml","text/yaml","image/jpeg","image/png","image/webp","image/gif"]).join(", "))}"></label>
+            <label>Пустой файл<select name="empty_file_behavior"><option value="reject" ${module.config?.empty_file_behavior!=="caption_only"?"selected":""}>Отклонить с сообщением</option><option value="caption_only" ${module.config?.empty_file_behavior==="caption_only"?"selected":""}>Ответить только по подписи</option></select></label>
+            <label>Битый / нечитаемый документ<select name="corrupt_file_behavior"><option value="reject" ${module.config?.corrupt_file_behavior!=="caption_only"?"selected":""}>Отклонить с сообщением</option><option value="caption_only" ${module.config?.corrupt_file_behavior==="caption_only"?"selected":""}>Ответить только по подписи</option></select></label>
+          `:""}
+          ${module.module==="stt"?`
+            <label class="wide">Разрешённые расширения (через запятую)<input name="allowed_extensions" value="${esc((module.config?.allowed_extensions||[".wav",".mp3",".ogg",".oga",".m4a",".flac",".webm",".audio"]).join(", "))}"></label>
+            <label class="wide">Разрешённые MIME-типы (через запятую)<input name="allowed_mime_types" value="${esc((module.config?.allowed_mime_types||["application/octet-stream","audio/aac","audio/flac","audio/mp4","audio/mpeg","audio/ogg","audio/wav","audio/webm","audio/x-wav"]).join(", "))}"></label>
+          `:""}
+          ${module.module==="memory"?`
+            <label>Область памяти<select name="memory_scope"><option value="chat" ${module.config?.memory_scope!=="user"&&module.config?.memory_scope!=="bot"?"selected":""}>Только этот чат</option><option value="user" ${module.config?.memory_scope==="user"?"selected":""}>Все чаты одного пользователя</option><option value="bot" ${module.config?.memory_scope==="bot"?"selected":""}>Общая память рабочего бота (все его пользователи)</option></select></label>
+            <label>TTL, дней (0 — без срока)<input name="ttl_days" type="number" min="0" max="3650" value="${esc(module.config?.ttl_days??90)}"></label>
+            <label>Максимум записей на область<input name="max_entries" type="number" min="1" max="10000" value="${esc(module.config?.max_entries||1000)}"></label>
+            <label>Число извлекаемых записей<input name="max_results" type="number" min="1" max="5" value="${esc(module.config?.max_results||3)}"></label>
+            <label>Минимум совпавших слов<input name="min_match_tokens" type="number" min="1" max="12" value="${esc(module.config?.min_match_tokens||1)}"></label>
+            <label>Запускать суммаризацию каждые N новых записей<input name="summarize_after" type="number" min="4" max="500" value="${esc(module.config?.summarize_after||12)}"></label>
+            <div class="check"><input name="summarize_enabled" type="checkbox" ${module.config?.summarize_enabled?"checked":""}><label>Включить суммаризацию через llm_main</label></div>
+          `:""}
           <label>API-ключ<input name="api_key" type="password" autocomplete="new-password" placeholder="${module.has_api_key?"Оставьте пустым, чтобы не менять":"Не задан"}"></label>
-          <label class="wide">Дополнительная конфигурация (JSON)<textarea name="config">${esc(JSON.stringify(module.config||{},null,2))}</textarea></label>
+          <label class="wide">Дополнительная конфигурация (JSON)<textarea name="config">${esc(JSON.stringify(Object.fromEntries(Object.entries(module.config||{}).filter(([key])=>!["provider","model_name","timeout_sec","max_retries","max_file_bytes","max_document_chars","chunk_chars","chunk_overlap_chars","chunk_strategy","processing_mode","vision_detail","allowed_extensions","allowed_mime_types","empty_file_behavior","corrupt_file_behavior","fallback_backend","temperature","max_tokens","memory_scope","ttl_days","max_entries","max_results","min_match_tokens","summarize_enabled","summarize_after","width","height","steps","cfg_scale","negative_prompt","sampler_name"].includes(key))),null,2))}</textarea></label>
           <div class="check"><input name="enabled" type="checkbox" ${module.enabled?"checked":""}><label>Модуль включён</label></div>
         </div>
         <div class="toolbar" style="margin-top:12px">${button("Сохранить модуль","save-module:"+module.module,"primary")}</div>
-      </div>`).join("");
-      root.innerHTML = `<div class="panel">
+      </div>`;
+      }).join("");
+      root.innerHTML = `${llamaPanel}<div class="panel" style="margin-top:15px">
           <div class="section-head"><h2>ИИ-эндпоинты</h2><span class="muted">Версия конфигурации ${config.config_version}</span></div>
-          <p class="hint">Ключ не отображается. Оставьте поле API-ключа пустым, чтобы сохранить текущий ключ. Для локального llama.cpp обычно используется host 127.0.0.1, порт 9912, путь /v1.</p>
-          ${endpoints || '<div class="empty">Эндпоинты ещё не созданы. Добавьте их через Control Bot.</div>'}
+          <p class="hint">Ключ не отображается. Оставьте API-ключ пустым, чтобы сохранить текущий ключ. Укажите host и port уже запущенного llama-server (на той же машине обычно 127.0.0.1:9912), путь API обычно /v1. Нажмите «Загрузить модели с сервера» и выберите ID. llama.cpp показывает только модель, уже загруженную сервером; файлы GGUF на диске нужно сначала загрузить запуском llama-server. Для другого компьютера укажите доступный с машины бота LAN-адрес.</p>
+          ${endpoints}
         </div>
         <div class="panel" style="margin-top:15px"><div class="section-head"><h2>Управление сервисами</h2></div>
           <p class="muted">Перезапуск Control Bot запускает его заново вместе с рабочими ботами. Перезапуск Broker кратковременно остановит обработку очереди.</p>
@@ -323,9 +498,20 @@
         </div>`;
       root.innerHTML += `<div class="panel" style="margin-top:15px">
         <div class="section-head"><h2>Дополнительные модули</h2><span class="muted">STT · TTS · Media · Image · Memory</span></div>
-        <p class="hint">Каждый модуль подключается через отдельный HTTP(S) адаптер. Ключ скрыт; пустое поле сохраняет текущий.</p>
+        <p class="hint">OpenAI-compatible-модули подключаются к Base URL с API, совместимым с указанным маршрутом; например, llama.cpp vision на http://127.0.0.1:9912/v1. Ключ скрыт; пустое поле сохраняет текущий. После изменения нажмите «Сохранить модуль» и проверьте задачу в разделе «Задачи и логи».</p>
         ${modules || '<div class="empty">Список модулей пока пуст.</div>'}
       </div>`;
+      const llamaRuntimeForm = root.querySelector("[data-llama-runtime]");
+      if (llamaRuntimeForm) {
+        const autoStart = llamaRuntimeForm.querySelector('[name="auto_start"]');
+        const updateManagedFields = () => {
+          llamaRuntimeForm.querySelectorAll("[data-managed-only]").forEach(field => {
+            field.disabled = !autoStart.checked;
+          });
+        };
+        autoStart.addEventListener("change", updateManagedFields);
+        updateManagedFields();
+      }
     }
     async function showAccess(root) {
       const config = await loadConfig();
@@ -337,6 +523,17 @@
         </tbody></table></div>`:'<div class="empty">Записей нет</div>'}</div>`).join("");
       const admins = config.admins.map(item=>`<tr>${Object.entries(item).map(([key,value])=>`<td>${esc(value)}</td>`).join("")}</tr>`).join("");
       const groupMembers = config.group_members.map(item=>`<tr><td>${esc(item.group_chat_id)}</td><td>${esc(item.user_id)}</td><td>${esc(item.full_name)}</td><td>${esc(item.username)}</td><td>${esc(item.role)} / ${esc(item.status)}</td><td>${esc(item.updated_at)}</td></tr>`).join("");
+      const roleOptions = {
+        member:["member"],
+        administrator:["member","admin"],
+        creator:["member","admin","creator"],
+        restricted:["member"],
+        left:["member"],
+        kicked:["member"]
+      };
+      const roleMapping = Object.entries(roleOptions).map(([status,allowed])=>`<label>${esc(status)}
+        <select name="${esc(status)}">${allowed.map(role=>`<option value="${role}" ${config.group_role_mapping?.[status]===role?"selected":""}>${esc(role)}</option>`).join("")}</select>
+      </label>`).join("");
       const audit = config.acl_audit.map(item=>`<tr><td>${esc(item.created_at)}</td><td>${esc(item.user_id)}</td><td>${esc(item.chat_id)}</td><td>${esc(item.decision)}</td><td>${esc(item.reason)}</td></tr>`).join("");
       root.innerHTML = `<div class="panel">
           <div class="section-head"><h2>Добавить правило доступа</h2></div>
@@ -354,6 +551,17 @@
             <label>Синхронизация, секунд<input id="group-sync" type="number" min="60" max="86400" value="3600"></label>
             <div class="check"><input id="group-allow-dm" type="checkbox"><label>Разрешить личные сообщения участникам</label></div>
           </div><div class="toolbar" style="margin-top:12px">${button("Сохранить группу","group-add","primary")}</div>
+        </div>
+        <div class="panel" style="margin-top:15px">
+          <div class="section-head"><h2>Правила сопоставления ролей</h2></div>
+          <p class="hint">Сопоставление Telegram status → роль применяется только к подтверждённым участникам. Оно может только понизить привилегии. Неизвестный статус всегда получает безопасную роль member и не даёт доступа к trusted group.</p>
+          <div class="form-grid">
+            <div class="check"><input id="role-mapping-enabled" type="checkbox" ${config.group_role_settings?.enabled!==false?"checked":""}><label for="role-mapping-enabled">Включить настраиваемое сопоставление ролей</label></div>
+            <label>Роль по умолчанию для неизвестных/новых данных<select id="role-default"><option value="member">member (без повышения прав)</option></select></label>
+            <label>Fallback при неизвестном Telegram status<select id="role-fallback"><option value="member">member (доступ не повышается)</option></select></label>
+          </div>
+          <div class="form-grid">${roleMapping}</div>
+          <div class="toolbar" style="margin-top:12px">${button("Сохранить сопоставление ролей","save-role-mapping","primary")}</div>
         </div>
         <div class="grid two" style="margin-top:15px">${sections}</div>
         <div class="panel" style="margin-top:15px"><div class="section-head"><h2>Кэш участников групп</h2><span class="muted">${config.group_members.length} записей</span></div>
@@ -399,7 +607,7 @@
       root.innerHTML = `<div class="panel">
           <div class="section-head"><h2>Поиск в интернете</h2>${search? (search.enabled?'<span class="badge online">Включён</span>':'<span class="badge disabled">Выключен</span>'):""}</div>
           <div class="form-grid">
-            <label>Провайдер<select id="search-engine">${["duckduckgo","searxng","tavily","brave","custom_http"].map(x=>`<option value="${x}" ${search?.engine===x?"selected":""}>${x}</option>`).join("")}</select></label>
+            <label>Провайдер<select id="search-engine">${["duckduckgo","bing","searxng","tavily","brave","custom_http"].map(x=>`<option value="${x}" ${search?.engine===x?"selected":""}>${x}</option>`).join("")}</select></label>
             <label>Base URL<input id="search-base" value="${esc(search?.base_url||"")}" placeholder="https://searx.example"></label>
             <label>Endpoint<input id="search-endpoint" value="${esc(search?.endpoint||"")}" placeholder="https://provider/search"></label>
             <label>API-ключ<input id="search-key" type="password" autocomplete="new-password" placeholder="${search?.has_api_key?"Оставьте пустым, чтобы не менять":"Не задан"}"></label>
@@ -456,13 +664,282 @@
           <pre id="log-output" class="muted">Выберите сервис и нажмите «Загрузить последние строки».</pre>
         </div>`;
     }
+    const bustingModuleLabels = {
+      llm_main:"Основной чат",
+      llm_fallback:"Резервный чат",
+      memory_llm:"Модель памяти",
+      memory:"Память",
+      media_docs:"Фото и документы",
+      stt:"Распознавание речи (STT)",
+      tts:"Озвучка (TTS)",
+      image_gen:"Генерация изображений"
+    };
+    function bustingEndpointParts(value) {
+      try {
+        const url = new URL(value || "http://127.0.0.1:9912/v1");
+        return {
+          scheme:url.protocol.replace(":",""),
+          host:url.hostname.replace(/^\[|\]$/g,""),
+          port:url.port || (url.protocol==="https:" ? "443" : "80"),
+          api_path:url.pathname==="/" ? "" : url.pathname,
+          health_path:"/health"
+        };
+      } catch {
+        return {scheme:"http",host:"127.0.0.1",port:"9912",api_path:"/v1",health_path:"/health"};
+      }
+    }
+    function bustingProfileEditor(profile={},index=0) {
+      const endpoint = bustingEndpointParts(profile.endpoint);
+      let healthPath = endpoint.health_path;
+      try {
+        if(profile.health_url) healthPath = new URL(profile.health_url).pathname || "/health";
+      } catch {}
+      const moduleChecks = Object.entries(bustingModuleLabels).map(([module,label])=>`
+        <label class="check"><input type="checkbox" data-module="${module}" ${(profile.modules||[]).includes(module)?"checked":""}>
+          <span>${esc(label)} <span class="muted">(${module})</span></span></label>`).join("");
+      const scriptName = String(profile.start_script||"").split(/[\\/]/).pop();
+      return `<section class="item-card" data-busting-profile>
+        <div class="section-head"><div><h3>Модель ${index+1}</h3><span class="muted" data-script-label>${scriptName?`Файл уже выбран: ${esc(scriptName)}`:"Сначала выберите BAT-файл запуска"}</span></div>
+          <div class="toolbar"><label class="check"><input type="checkbox" data-field="enabled" ${profile.enabled===false?"":"checked"}>Использовать профиль</label><button class="danger" data-action="remove-busting-profile">Удалить профиль</button></div></div>
+        <input type="hidden" data-field="id" value="${esc(profile.id||`profile-${Date.now()}-${index}`)}">
+        <input type="hidden" data-field="start_script" value="${esc(profile.start_script||"")}">
+        <input type="hidden" data-field="stop_script" value="${esc(profile.stop_script||"")}">
+        <div class="form-grid">
+          <label>Понятное название<input data-field="name" maxlength="100" value="${esc(profile.name||"Модель "+(index+1))}" placeholder="Например: Основная модель"></label>
+          <label>Файл запуска (.bat или .cmd)
+            <input type="file" data-busting-file accept=".bat,.cmd,text/plain">
+            <small class="muted">Файл скопируется на сервер панели. Загрузка сама его не запускает.</small>
+          </label>
+        </div>
+        <fieldset style="border:1px solid var(--border);border-radius:10px;padding:12px;margin:12px 0">
+          <legend>Для каких задач использовать эту модель</legend>
+          <div class="busting-modules" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px">${moduleChecks}</div>
+        </fieldset>
+        <details><summary>Адрес и дополнительные параметры</summary>
+          <p class="hint">После выбора BAT порт и API-путь заполнятся автоматически, если их удалось найти. Если сервер запущен на этой же машине, оставьте адрес 127.0.0.1. Для удалённой машины укажите её IP. Эти ожидания относятся только к запуску/остановке процесса, не к длительности генерации.</p>
+          <p class="hint">Для Stable Diffusion WebUI / Forge API проверьте готовность по <code>/sdapi/v1/samplers</code> (не <code>/health</code>): иначе Broker дождётся таймаута, остановит запущенный BAT и вернёт ошибку. В «ИИ и эндпоинты» отдельно включите image_gen и выберите backend Stable Diffusion WebUI / Forge API. Base URL лучше указать без <code>/v1</code>; если BAT-профиль уже содержит <code>/v1</code>, адаптер Forge удалит этот суффикс при вызове.</p>
+          <div class="form-grid">
+            <label>Соединение<select data-field="scheme"><option value="http" ${endpoint.scheme==="https"?"":"selected"}>Обычное (HTTP)</option><option value="https" ${endpoint.scheme==="https"?"selected":""}>Защищённое (HTTPS)</option></select></label>
+            <label>Адрес сервера (IP или имя)<input data-field="host" value="${esc(endpoint.host)}" placeholder="127.0.0.1"></label>
+            <label>Порт<input data-field="port" type="number" min="1" max="65535" value="${esc(endpoint.port)}"></label>
+            <label>Путь API<input data-field="api_path" value="${esc(endpoint.api_path)}" placeholder="/v1"></label>
+            <label>Путь проверки готовности<input data-field="health_path" value="${esc(healthPath)}" placeholder="/health"></label>
+            <label>Имя модели в API (необязательно)<input data-field="model_name" value="${esc(profile.model_name||"")}" placeholder="Если пусто — используется настройка модуля"></label>
+            <label>Python для BAT (необязательно)<input data-field="python_executable" value="${esc(profile.python_executable||"")}" placeholder="Полный путь к совместимому python.exe"></label>
+            <label>Новый venv для BAT (необязательно)<input data-field="venv_dir" value="${esc(profile.venv_dir||"")}" placeholder="например: venv-modelbot-py310"></label>
+            <label>Ожидание запуска модели, секунд<input data-field="startup_timeout_sec" type="number" min="2" max="900" value="${esc(profile.startup_timeout_sec??180)}"></label>
+            <label>Ожидание остановки старой модели, секунд<input data-field="shutdown_timeout_sec" type="number" min="1" max="180" value="${esc(profile.shutdown_timeout_sec??20)}"></label>
+          </div>
+          <p class="hint">Для старой Forge-сборки можно указать отдельный совместимый Python и новый venv. Эти значения передаются BAT как переменные PYTHON и VENV_DIR; существующее venv не удаляется. Увеличьте ожидание запуска, если первый запуск устанавливает зависимости.</p>
+        </details>
+      </section>`;
+    }
+    async function showBusting(root) {
+      const data = await api("/api/busting");
+      const config = data.config || {enabled:false,profiles:[]};
+      const status = data.status || {};
+      const profiles = Array.isArray(config.profiles) ? config.profiles : [];
+      const profileRows = profiles.map(profile=>`<tr>
+        <td><strong>${esc(profile.name||profile.id)}</strong><div class="muted">${esc(profile.id)}</div></td>
+        <td>${esc((profile.modules||[]).join(", ")||"модули не назначены")}</td>
+        <td>${profile.enabled?"включён":"выключен"} · ${profile.start_script?"скрипт задан":"скрипт не задан"}</td>
+        <td>${esc(profile.endpoint||"штатный endpoint")}</td>
+      </tr>`).join("");
+      root.innerHTML = `<div class="panel">
+        <div class="section-head"><h2>Статус переключателя моделей</h2>
+          <span class="badge ${status.switching?"warning":status.process_running?"online":"disabled"}">${status.switching?"Переключение":status.process_running?"Модель загружена":"Ожидание"}</span>
+        </div>
+        <div class="service-grid">
+          <div class="service"><strong>Busting</strong>${config.enabled?"включён":"выключен"}</div>
+          <div class="service"><strong>Активный профиль</strong>${esc(status.active_name||"нет")}</div>
+          <div class="service"><strong>Очередь Broker</strong>${esc(status.buffered_jobs??0)} запросов в буфере</div>
+          <div class="service"><strong>Конфигурация</strong>${profiles.length} профилей · version ${esc(data.config_version??"актуальная")}</div>
+        </div>
+        ${status.last_error?`<div class="notice error">${esc(status.last_error)}</div>`:""}
+        <p class="hint">Профиль остаётся активным в VRAM после ответа. При запросе другого назначенного модуля Broker удерживает запросы в устойчивой SQLite-очереди, останавливает управляемый процесс, запускает нужный скрипт, ожидает health URL и только затем передаёт запрос.</p>
+        <div class="table-wrap"><table><thead><tr><th>Профиль</th><th>Назначенные модули</th><th>Состояние</th><th>API endpoint</th></tr></thead><tbody>${profileRows||'<tr><td colspan="4" class="empty">Профили не настроены; используется штатная маршрутизация.</td></tr>'}</tbody></table></div>
+      </div>
+      <div class="panel" style="margin-top:15px">
+        <div class="section-head"><h2>Настройка Busting</h2></div>
+        <div class="notice error"><strong>Безопасность:</strong> start/stop-скрипты выполняются с правами процесса Broker. Указывайте только доверенные файлы. Не вставляйте секреты в скрипты или вывод; stdout/stderr не сохраняются.</div>
+        <div class="check"><input id="busting-enabled" type="checkbox" ${config.enabled?"checked":""}><label for="busting-enabled">Включить переключение моделей</label></div>
+        <div class="notice" style="margin-top:12px"><strong>Настройка в 3 шага:</strong> добавьте профиль → выберите свой BAT-файл → проверьте назначение модуля и найденный адрес. Для локального BAT мастер подставит 127.0.0.1 и прочитает порт из файла. Если сервер на другом компьютере — впишите его IP в «Адрес сервера». Сам файл запускается только после сохранения профиля, включения Busting и первого запроса назначенного модуля.</div>
+        <div id="busting-profile-editors">${profiles.map((profile,index)=>bustingProfileEditor(profile,index)).join("")||bustingProfileEditor({},0)}</div>
+        <div class="toolbar" style="margin-top:12px">
+          ${button("Добавить модель","add-busting-profile")}
+          ${button("Сохранить настройки","save-busting","primary")}
+        </div>
+        <p class="hint">Мастер не запускает BAT для определения параметров: он только читает текст файла и пытается найти порт и адрес. Значение 0.0.0.0 заменяется на 127.0.0.1 для обращения с этой же машины. Убедитесь, что BAT запускает сервер в foreground (не через отдельный start/ detach).</p>
+      </div>`;
+    }
+    async function showGuide(root) {
+        const config = await loadConfig();
+        const overview = state.overview || await api("/api/overview");
+        state.overview = overview;
+        const imageModule=config.modules.find(module=>module.module==="image_gen");
+        const modules = config.modules.map(module=>`<tr>
+          <td><strong>${esc(module.module)}</strong><div class="muted">${module.enabled?"включён":"выключен"}</div></td>
+          <td>${esc(module.config?.provider||"provider не выбран")}</td>
+          <td>${esc(module.endpoint||"локальная реализация")}</td>
+          <td>${esc(module.config?.model_name||"—")}</td>
+          <td>${esc(module.config?.timeout_sec??"—")} s · retries ${esc(module.config?.max_retries??1)}</td>
+        </tr>`).join("");
+        const commandRows=[
+          ["/start","Приветствие и статус доступности бота."],
+          ["/help","Список команд и триггеров именно этого бота."],
+          ["/reset","Сброс сохранённой истории диалога."],
+          ["/search <запрос>","Запрос к настроенному модулю исследования."],
+          ["/speak <текст>","Ответ с озвучкой, если включён модуль tts."],
+          ["/image <описание>","Ответ с PNG, если image_gen включён и настроен."]
+        ].map(([command,description])=>`<tr><td><code>${esc(command)}</code></td><td>${esc(description)}</td></tr>`).join("");
+        const triggerRows=(config.bots||[]).flatMap(bot=>(bot.triggers||[]).map(rule=>`<tr>
+          <td>${esc(bot.username?`@${bot.username}`:bot.bot_id)}</td>
+          <td><code>${esc(rule.trigger)} &lt;контекст&gt;</code></td>
+          <td>${esc(rule.module)}</td>
+        </tr>`)).join("");
+        const imageSetupNotice=imageModule?.enabled
+          ? `<div class="notice"><strong>image_gen включён (${esc(imageModule.config?.provider||"provider не выбран")}):</strong> для Forge выберите Stable Diffusion WebUI / Forge API и Base URL с портом Forge; суффикс /v1 допустим и автоматически удаляется при вызове Forge API.</div>`
+          : `<div class="notice"><strong>image_gen сейчас выключен.</strong> Наличие профиля image_gen в Busting само по себе не включает модуль. Откройте «ИИ и эндпоинты», включите image_gen, выберите backend и сохраните настройки; иначе /image и его триггеры завершатся сообщением о недоступности.</div>`;
+        root.innerHTML = `<div class="panel">
+          <h2>Как настраивать модули</h2>
+          <p>Откройте «ИИ и эндпоинты». Настраиваются provider/backend, Base URL (поле API <code>endpoint</code>), модель, API-ключ (шифруется), timeout, retries, max_file_bytes и резервный backend. Поддерживаются алиасы backend/model/timeout/retries/max_file_size. Резервный backend использует тот же URL и ключ. llama.cpp подходит для чата и vision, но не заменяет STT, TTS или генератор изображений без соответствующих API маршрутов.</p>
+          <div class="table-wrap"><table><thead><tr><th>Модуль</th><th>Provider</th><th>Endpoint</th><th>Модель</th><th>Таймаут / повторы</th></tr></thead><tbody>${modules}</tbody></table></div>
+          <div class="notice"><strong>media_docs:</strong> укажите допустимые расширения/MIME, лимит байтов, max_document_chars, стратегию чанкинга, chunk_chars и overlap. auto выбирает локальное извлечение текста для документов и vision для изображений; OCR требует OCR-capable HTTP backend. Для пустого/битого файла выберите reject или caption_only. Сканированный PDF без OCR backend не читается.</div>
+          <div class="notice"><strong>llama.cpp vision:</strong> по умолчанию сервер внешний и запускается отдельно от платформы. Укажите его доступный host:port и путь /v1 в llm_main, затем нажмите «Загрузить модели с сервера». Список /v1/models содержит уже загруженные в llama-server модели, а не все GGUF на диске. Для vision самостоятельно запустите сервер с совместимыми GGUF и mmproj. Карточка автозапуска необязательна; её пути не управляют внешним процессом.</div>
+          <div class="notice"><strong>memory:</strong> встроенная память хранит Q/A в SQLite и ранжирует совпадения ключевых слов; min_match_tokens задаёт порог. Scope chat ограничивает контекст чатом, user объединяет чаты того же пользователя, bot делит записи между всеми пользователями этого worker и может раскрывать сохранённые факты. TTL удаляет просроченное; 0 отключает срок. summarize_enabled/summarize_after включают сводку через llm_main. Это не vector-RAG. В scope bot /reset оставляет общую сводку и сообщает об этом.</div>
+          <div class="notice"><strong>STT / TTS:</strong> выбирайте API-совместимый backend. STT использует /audio/transcriptions, TTS — /audio/speech; для STT есть язык/подсказка, для TTS — голос/формат/скорость.</div>
+          <div class="notice"><strong>Генерация изображений Forge:</strong> выберите provider Stable Diffusion WebUI / Forge API, укажите endpoint Forge (обычно http://127.0.0.1:7860) и включите модуль. Код вызывает /sdapi/v1/txt2img и отправляет изображение PNG; можно настраивать ширину/высоту, шаги, CFG, sampler, negative prompt и timeout до 600 секунд. Обычная LLM-модель только формирует prompt и не создаёт изображение.</div>
+          ${imageSetupNotice}
+          <p class="hint">Диагностика памяти: ${esc(overview.memory.entries)} записей · ${esc(overview.memory.summaries)} summary · последняя запись: ${esc(overview.memory.latest_entry_at||"нет данных")}. Счётчики не раскрывают содержание диалогов.</p>
+          <div class="notice"><strong>Снижение ошибок:</strong> после изменения конфигурации проверьте health модулей и последнюю задачу в «Задачи и логи». Ошибка одного необязательного шага не должна отменять уже полученный ответ; для required шага Broker возвращает стандартное сообщение недоступности.</div>
+        </div>
+        <div class="panel" style="margin-top:15px">
+          <h2>Команды рабочих ИИ-ботов</h2>
+          <p>Эти команды обрабатывает текущая версия Telegram-воркера. /search, /speak и /image отправляются как текстовые команды; нужный модуль должен быть включён и настроен.</p>
+          <div class="table-wrap"><table><thead><tr><th>Команда</th><th>Назначение</th></tr></thead><tbody>${commandRows}</tbody></table></div>
+          <h3 style="margin-top:18px">Настроенные триггеры</h3>
+          <p>Триггеры индивидуальны для рабочего бота: «Telegram-боты → выбрать бота → Триггеры модулей». В начале сообщения напишите слово-триггер и контекст, например <code>нарисуй: кот в космосе</code>. Триггер вызывает указанный модуль; контекст после слова передаётся ему. Модуль должен быть включён отдельно на странице «ИИ и эндпоинты».</p>
+          <div class="table-wrap"><table><thead><tr><th>Бот</th><th>Формат</th><th>Модуль</th></tr></thead><tbody>${triggerRows||'<tr><td colspan="3" class="empty">Триггеры пока не настроены</td></tr>'}</tbody></table></div>
+        </div>
+        <div class="panel" style="margin-top:15px">
+          <h2>Ответы и сообщения состояния</h2>
+          <p>В «Telegram-боты» можно выключить отправку ответов как reply, но это не меняет правило адресации в группе: бот отвечает на упоминание или reply на сообщение самого бота. Lifecycle-шаблоны принимают {bot_name}, {username}, {id}, {timestamp}, {reason}; совместимые алиасы — {bot_username}, {bot_id}, {time}. Пустой шаблон отключает уведомление.</p>
+          <p>Конфигурация БД обновляется с config_version. Broker подхватывает модульные и endpoint-настройки горячо; для reply и lifecycle worker читает актуальные данные при отправке. Изменение токена перезапускает только целевой worker.</p>
+        </div>`;
+    }
     async function perform(action, element) {
       try {
         let result;
-        if (action.startsWith("save-prompt:")) {
+        if (action==="save-busting") {
+          const profiles=[];
+          for(const editor of document.querySelectorAll("[data-busting-profile]")) {
+            const value=field=>editor.querySelector(`[data-field="${field}"]`);
+            const startScript=value("start_script").value;
+            if(!startScript) continue;
+            const modules=[...editor.querySelectorAll("[data-module]:checked")].map(input=>input.dataset.module);
+            if(!modules.length) throw new Error("Для каждого BAT-файла выберите хотя бы один тип задачи.");
+            const name=value("name").value.trim();
+            if(!name) throw new Error("Укажите понятное название профиля.");
+            const startupTimeout=Number(value("startup_timeout_sec").value);
+            const shutdownTimeout=Number(value("shutdown_timeout_sec").value);
+            if(!Number.isInteger(startupTimeout)||startupTimeout<2||startupTimeout>900)
+              throw new Error("Ожидание запуска модели должно быть от 2 до 900 секунд. Это не таймаут ответа.");
+            if(!Number.isInteger(shutdownTimeout)||shutdownTimeout<1||shutdownTimeout>180)
+              throw new Error("Ожидание остановки старой модели должно быть от 1 до 180 секунд. Для image_gen задайте время ожидания ответа в настройках модуля.");
+            const host=value("host").value.trim();
+            const port=Number(value("port").value);
+            if(!host || !Number.isInteger(port) || port<1 || port>65535) throw new Error("Проверьте IP/имя сервера и порт.");
+            for(const module of modules) {
+              if(profiles.some(profile=>profile.modules.includes(module))) {
+                throw new Error(`Для задачи «${bustingModuleLabels[module]||module}» уже выбран другой профиль.`);
+              }
+            }
+            const urlHost=host.includes(":")&&!host.startsWith("[")?`[${host}]`:host;
+            const scheme=value("scheme").value;
+            const apiPath=value("api_path").value.trim();
+            const healthPath=value("health_path").value.trim();
+            const base=`${scheme}://${urlHost}:${port}`;
+            const endpointPath=apiPath?`/${apiPath.replace(/^\/+|\/+$/g,"")}`:"";
+            const healthUrl=healthPath?`${base}/${healthPath.replace(/^\/+/,"")}`:"";
+            profiles.push({
+              id:value("id").value,
+              name,
+              modules,
+              enabled:value("enabled").checked,
+              start_script:startScript,
+              stop_script:value("stop_script").value,
+              endpoint:`${base}${endpointPath}`,
+              health_url:healthUrl,
+              model_name:value("model_name").value.trim(),
+              python_executable:value("python_executable").value.trim(),
+              venv_dir:value("venv_dir").value.trim(),
+              startup_timeout_sec:startupTimeout,
+              shutdown_timeout_sec:shutdownTimeout
+            });
+          }
+          const body={enabled:document.getElementById("busting-enabled").checked,profiles};
+          if(body.enabled && profiles.some(profile=>profile.enabled) &&
+            !confirm("Busting запускает заданные скрипты с правами Broker. Включать только для доверенных файлов. Продолжить?")) return;
+          result=await api("/api/busting",{method:"PUT",body});
+          toast(`Busting сохранён. Версия конфигурации ${result.config_version}.`);
+        } else if (action==="add-busting-profile") {
+          const editors=document.getElementById("busting-profile-editors");
+          const index=editors.querySelectorAll("[data-busting-profile]").length;
+          editors.insertAdjacentHTML("beforeend",bustingProfileEditor({id:`profile-${Date.now()}`,modules:[]},index));
+          return;
+        } else if (action==="remove-busting-profile") {
+          element.closest("[data-busting-profile]")?.remove();
+          return;
+        } else if (action==="add-trigger-rule") {
+          element.closest("[data-trigger-bot]")?.querySelector("[data-trigger-rules]")
+            ?.insertAdjacentHTML("beforeend",triggerRuleEditor());
+          return;
+        } else if (action==="remove-trigger-rule") {
+          element.closest("[data-trigger-rule]")?.remove();
+          return;
+        } else if (action.startsWith("save-triggers:")) {
+          const botId=action.split(":")[1];
+          const editor=document.querySelector(`[data-trigger-bot="${CSS.escape(botId)}"]`);
+          const triggers=[...editor.querySelectorAll("[data-trigger-rule]")].map(row=>({
+            trigger:row.querySelector("[data-trigger-word]").value.trim(),
+            module:row.querySelector("[data-trigger-module]").value
+          }));
+          if(triggers.some(item=>!item.trigger)) throw new Error("Укажите слово для каждого правила.");
+          if(new Set(triggers.map(item=>item.trigger.toLocaleLowerCase())).size!==triggers.length)
+            throw new Error("Слова-триггеры не должны повторяться.");
+          result=await api(`/api/bots/${encodeURIComponent(botId)}/triggers`,{method:"POST",body:{triggers}});
+          toast(`Триггеры сохранены (${result.triggers.length}). Они действуют только для этого бота.`);
+        } else if (action==="save-llama-runtime") {
+          const form=document.querySelector("[data-llama-runtime]");
+          const value=name=>form.querySelector(`[name="${name}"]`);
+          result=await api("/api/llama-runtime",{method:"PUT",body:{
+            auto_start:value("auto_start").checked,
+            server_exe:value("server_exe").value.trim(),
+            model_path:value("model_path").value.trim(),
+            mmproj_path:value("mmproj_path").value.trim(),
+            mmproj_auto:value("mmproj_auto").checked,
+            port:Number(value("port").value),
+            context_size:Number(value("context_size").value)
+          }});
+          toast(result.restart_required
+            ? `Параметры сохранены (config ${result.config_version}). Для применения настроек автозапуска используйте ${result.restart_command}; будут затронуты только процессы, управляемые платформой.`
+            : `Параметры сохранены (config ${result.config_version}). Автозапуск выключен: внешний llama-server не изменён и не перезапускался. Настройте его адрес в llm_main.`);
+        } else if (action.startsWith("save-prompt:")) {
           const id=action.split(":")[1];
           result=await api(`/api/bots/${encodeURIComponent(id)}/prompt`,{method:"POST",body:{system_prompt:document.getElementById(`prompt-${id}`).value}});
           toast(`Промт сохранён. Версия конфигурации ${result.config_version}.`);
+        } else if (action.startsWith("save-lifecycle:")) {
+          const id=action.split(":")[1];
+          const chatValue=document.getElementById(`status-chat-${id}`).value.trim();
+          const statusChatId=chatValue ? Number(chatValue) : 0;
+          if(chatValue && !Number.isSafeInteger(statusChatId)) throw new Error("Введите целочисленный Telegram chat ID.");
+          result=await api(`/api/bots/${encodeURIComponent(id)}/lifecycle`,{method:"POST",body:{
+            status_chat_id:statusChatId,
+            startup_message:document.getElementById(`startup-${id}`).value,
+            shutdown_message:document.getElementById(`shutdown-${id}`).value,
+            reply_to_message:document.getElementById(`reply-${id}`).checked
+          }});
+          toast(`Уведомления сохранены. Версия конфигурации ${result.config_version}.`);
         } else if (action.startsWith("save-token:")) {
           const id=action.split(":")[1];
           const token=document.getElementById(`token-${id}`).value.trim();
@@ -479,6 +956,21 @@
           const id=action.split(":")[1];
           result=await api(`/api/bots/${encodeURIComponent(id)}/restart`,{method:"POST"});
           toast("Воркер остановлен; Control Bot запустит его повторно.");
+        } else if (action.startsWith("discover-models:")) {
+          const slot=action.split(":")[1];
+          const form=document.querySelector(`[data-slot="${CSS.escape(slot)}"]`);
+          const value=name=>form.querySelector(`[name="${name}"]`);
+          result=await api(`/api/endpoints/${encodeURIComponent(slot)}/models`,{method:"POST",body:{
+            host:value("host").value.trim(),port:Number(value("port").value),
+            base_path:value("base_path").value.trim(),api_key:value("api_key").value,
+            timeout_sec:Number(value("timeout_sec").value)
+          }});
+          const datalist=form.querySelector("datalist");
+          datalist.innerHTML=(result.models||[]).map(model=>`<option value="${esc(model)}"></option>`).join("");
+          if(!value("model_name").value.trim() && result.models?.length) value("model_name").value=result.models[0];
+          toast(result.models?.length
+            ? `Сервер вернул моделей: ${result.models.length}. Выберите ID из списка.`
+            : "Сервер доступен, но не вернул модели. Проверьте /v1/models и загрузите GGUF в llama-server.");
         } else if (action.startsWith("save-endpoint")) {
           const [kind,slot]=action.split(":");
           const form=document.querySelector(`[data-slot="${CSS.escape(slot)}"]`);
@@ -514,6 +1006,18 @@
             sync_interval_sec:Number(document.getElementById("group-sync").value)
           }});
           toast("Параметры доверенной группы сохранены.");
+        } else if (action==="save-role-mapping") {
+          const mapping={};
+          document.querySelectorAll("#content select[name]").forEach(field=>{
+            if(["member","administrator","creator","restricted","left","kicked"].includes(field.name)) mapping[field.name]=field.value;
+          });
+          result=await api("/api/group-role-mapping",{method:"PUT",body:{
+            mapping,
+            enabled:document.getElementById("role-mapping-enabled").checked,
+            default_role:document.getElementById("role-default").value,
+            unknown_status_fallback:document.getElementById("role-fallback").value
+          }});
+          toast(`Сопоставление ролей сохранено. Версия конфигурации ${result.config_version}.`);
         } else if (action.startsWith("save-mcp:")) {
           const id=action.split(":")[1];
           const form=document.querySelector(`[data-mcp-form="${CSS.escape(id)}"]`);
@@ -554,6 +1058,42 @@
           let config;
           try{config=JSON.parse(form.querySelector('[name="config"]').value||"{}");}
           catch{throw new Error("Конфигурация модуля должна быть корректным JSON-объектом.");}
+          if(!config||Array.isArray(config)||typeof config!=="object") throw new Error("Конфигурация модуля должна быть JSON-объектом.");
+          config.provider=form.querySelector('[name="provider"]').value;
+          config.fallback_backend=form.querySelector('[name="fallback_backend"]').value;
+          if(!config.fallback_backend) delete config.fallback_backend;
+          else if(config.fallback_backend===config.provider) throw new Error("Основной и резервный backend должны различаться.");
+          config.timeout_sec=Number(form.querySelector('[name="timeout_sec"]').value);
+          config.max_retries=Number(form.querySelector('[name="max_retries"]').value);
+          config.max_file_bytes=Number(form.querySelector('[name="max_file_bytes"]').value);
+          for(const key of ["max_document_chars","chunk_chars","chunk_overlap_chars","max_tokens","ttl_days","max_entries","max_results","min_match_tokens","width","height","steps"]) {
+            const field=form.querySelector(`[name="${key}"]`);
+            if(field) config[key]=Number(field.value);
+          }
+          const temperature=form.querySelector('[name="temperature"]');
+          if(temperature) config.temperature=Number(temperature.value);
+          const cfgScale=form.querySelector('[name="cfg_scale"]');
+          if(cfgScale) config.cfg_scale=Number(cfgScale.value);
+          for(const key of ["negative_prompt","sampler_name"]) {
+            const field=form.querySelector(`[name="${key}"]`);
+            if(field) config[key]=field.value;
+          }
+          const memoryScope=form.querySelector('[name="memory_scope"]');
+          if(memoryScope) config.memory_scope=memoryScope.value;
+          const summarizeAfter=form.querySelector('[name="summarize_after"]');
+          if(summarizeAfter) config.summarize_after=Number(summarizeAfter.value);
+          const summarizeEnabled=form.querySelector('[name="summarize_enabled"]');
+          if(summarizeEnabled) config.summarize_enabled=summarizeEnabled.checked;
+          for(const key of ["chunk_strategy","processing_mode","vision_detail","empty_file_behavior","corrupt_file_behavior"]) {
+            const field=form.querySelector(`[name="${key}"]`);
+            if(field) config[key]=field.value;
+          }
+          for(const key of ["allowed_extensions","allowed_mime_types"]) {
+            const field=form.querySelector(`[name="${key}"]`);
+            if(field) config[key]=field.value.split(",").map(value=>value.trim()).filter(Boolean);
+          }
+          const modelName=form.querySelector('[name="model_name"]').value.trim();
+          if(modelName) config.model_name=modelName; else delete config.model_name;
           await api(`/api/modules/${encodeURIComponent(id)}`,{method:"PUT",body:{
             endpoint:form.querySelector('[name="endpoint"]').value.trim(),
             api_key:form.querySelector('[name="api_key"]').value,
@@ -596,6 +1136,56 @@
         toast(error.message,true);
       }
     }
+    document.getElementById("content").addEventListener("change",async event=>{
+      const input=event.target.closest("[data-busting-file]");
+      if(!input || !input.files?.length) return;
+      const file=input.files[0];
+      if(file.size<1 || file.size>64*1024) {
+        toast("BAT-файл должен быть не пустым и не больше 64 КиБ.",true);
+        input.value="";
+        return;
+      }
+      if(!confirm("Выбранный BAT-файл будет скопирован на компьютер, где работает Model Bot. Он не запустится сейчас, но может быть выполнен позже с правами Broker. Продолжить только если доверяете этому файлу.")) {
+        input.value="";
+        return;
+      }
+      const editor=input.closest("[data-busting-profile]");
+      try {
+        const bytes=new Uint8Array(await file.arrayBuffer());
+        let binary="";
+        for(let offset=0;offset<bytes.length;offset+=0x8000) {
+          binary+=String.fromCharCode(...bytes.subarray(offset,Math.min(offset+0x8000,bytes.length)));
+        }
+        const uploaded=await api("/api/busting/scripts",{
+          method:"POST",
+          body:{filename:file.name,content_base64:btoa(binary)}
+        });
+        const set=(name,value)=>{editor.querySelector(`[data-field="${name}"]`).value=String(value??"");};
+        const detected=uploaded.detected;
+        set("start_script",uploaded.start_script);
+        set("host",detected.host);
+        set("port",detected.port);
+        set("api_path",detected.api_path);
+        set("health_path",detected.health_path);
+        const nameInput=editor.querySelector('[data-field="name"]');
+        if(!nameInput.value.trim() || /^Модель \d+$/.test(nameInput.value.trim())) {
+          nameInput.value=file.name.replace(/\.[^.]+$/,"");
+        }
+        const moduleInput=editor.querySelector(`[data-module="${detected.module}"]`);
+        if(moduleInput && !editor.querySelector("[data-module]:checked")) moduleInput.checked=true;
+        const backendHint=detected.provider==="stable_diffusion_webui"
+          ? " Forge распознан: в «ИИ и эндпоинты» для image_gen выберите Stable Diffusion WebUI / Forge API."
+          : "";
+        editor.querySelector("[data-script-label]").textContent=
+          `${uploaded.name} · найдено: ${detected.host}:${detected.port} · ${bustingModuleLabels[detected.module]||detected.module}${detected.provider==="stable_diffusion_webui"?" · Forge API":""}`;
+        if(backendHint) toast(`Forge BAT распознан. Адрес ${detected.host}:${detected.port};${backendHint}`,false);
+        else toast(`BAT добавлен. Автоопределён адрес ${detected.host}:${detected.port}; проверьте настройки перед сохранением.`);
+      } catch(error) {
+        toast(error.message,true);
+      } finally {
+        input.value="";
+      }
+    });
     document.getElementById("nav").addEventListener("click",event=>{
       const button=event.target.closest("[data-page]");
       if(button){state.page=button.dataset.page;render();}

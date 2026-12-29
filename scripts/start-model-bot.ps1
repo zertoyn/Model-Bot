@@ -62,6 +62,8 @@ try {
     if ($StartLlama -eq "true" -or $Stop) {
         $LlamaServer = [Environment]::GetEnvironmentVariable("LLAMA_SERVER_EXE", "Process")
         $LlamaModel = [Environment]::GetEnvironmentVariable("LLAMA_MODEL_PATH", "Process")
+        $LlamaMmproj = [Environment]::GetEnvironmentVariable("LLAMA_MMPROJ_PATH", "Process")
+        $LlamaMmprojAuto = [Environment]::GetEnvironmentVariable("LLAMA_MMPROJ_AUTO", "Process")
         $LlamaPort = [Environment]::GetEnvironmentVariable("LLAMA_PORT", "Process")
         $LlamaContext = [Environment]::GetEnvironmentVariable("LLAMA_CTX_SIZE", "Process")
         if (-not $LlamaPort) { $LlamaPort = "9912" }
@@ -70,6 +72,7 @@ try {
         if (-not $LlamaModel) { $LlamaModel = ".\models\model.gguf" }
         if (-not [System.IO.Path]::IsPathRooted($LlamaServer)) { $LlamaServer = Join-Path $ProjectRoot $LlamaServer }
         if (-not [System.IO.Path]::IsPathRooted($LlamaModel)) { $LlamaModel = Join-Path $ProjectRoot $LlamaModel }
+        if ($LlamaMmproj -and -not [System.IO.Path]::IsPathRooted($LlamaMmproj)) { $LlamaMmproj = Join-Path $ProjectRoot $LlamaMmproj }
         if ($StartLlama -eq "true") {
             if (-not (Test-Path -LiteralPath $LlamaServer -PathType Leaf)) {
                 throw "AUTO_START_LLAMA=true but llama-server executable was not found: $LlamaServer"
@@ -77,9 +80,15 @@ try {
             if (-not (Test-Path -LiteralPath $LlamaModel -PathType Leaf)) {
                 throw "AUTO_START_LLAMA=true but GGUF model was not found: $LlamaModel"
             }
+            if ($LlamaMmproj -and -not (Test-Path -LiteralPath $LlamaMmproj -PathType Leaf)) {
+                throw "LLAMA_MMPROJ_PATH points to a file that was not found: $LlamaMmproj"
+            }
         }
+        $LlamaArgs = @("--host", "127.0.0.1", "--port", $LlamaPort, "--model", $LlamaModel, "--ctx-size", $LlamaContext)
+        if ($LlamaMmproj) { $LlamaArgs += @("--mmproj", $LlamaMmproj) }
+        if ($LlamaMmprojAuto -eq "true") { $LlamaArgs += "--mmproj-auto" }
         $Units = @(
-            @{ Name = "llama"; File = $LlamaServer; Args = @("--host", "127.0.0.1", "--port", $LlamaPort, "--model", $LlamaModel, "--ctx-size", $LlamaContext) },
+            @{ Name = "llama"; File = $LlamaServer; Args = $LlamaArgs },
             @{ Name = "broker"; Module = "app.broker.main" },
             @{ Name = "control"; Module = "app.control_bot.main" },
             @{ Name = "dashboard"; Module = "app.dashboard.main" }

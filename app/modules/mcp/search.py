@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
-from urllib.parse import urlparse
+import re
+from html.parser import HTMLParser
+from xml.etree import ElementTree
+from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 
@@ -31,6 +35,16 @@ class SearchAdapter:
                 {"title": str(row.get("title", "")), "url": str(row.get("url", "")), "snippet": str(row.get("content", ""))}
                 for row in rows[:max_results]
             ]
+        elif engine == "wikipedia":
+            results = await self._wikipedia(query, max_results)
+        elif engine == "bing":
+            results = await asyncio.to_thread(
+                self._bing_rss,
+                query,
+                max_results,
+                str(self.config.get("language", "en")),
+                bool(self.config.get("safe_search", True)),
+            )
         elif engine == "tavily":
             key = str(self.config.get("api_key", ""))
             if not key:
@@ -86,37 +100,161 @@ class SearchAdapter:
         return self._filter_domains(results)
 
     @staticmethod
-    def _duckduckgo(query: str, max_results: int, safe_search: bool) -> list[dict[str, str]]:
-        # Public HTML endpoint requires no API key; response parsing is deliberately bounded.
-        import re
+    def _bing_rss(
+        query: str, max_results: int, language: str, safe_search: bool
+    ) -> list[dict[str, str]]:
+        with httpx.Client(timeout=12, follow_redirects=True) as client:
+            response = client.get(
+                "https://www.bing.com/search",
+                params={
+                    "q": query,
+                    "format": "rss",
+                    "setlang": language,
+                    "adlt": "strict" if safe_search else "off",
+                },
+                headers={
+                    "User-Agent": "ModelBot/1.0 (web research)",
+                    "Accept": "application/rss+xml, application/xml",
+                },
+            )
+            response.raise_for_status()
+        try:
+            root = ElementTree.fromstring(response.content)
+        except ElementTree.ParseError as exc:
+            raise RuntimeError("Bing search returned invalid RSS") from exc
+        results = []
+        for item in root.findall(".//item"):
+            title = (item.findtext("title") or "").strip()
+            url = (item.findtext("link") or "").strip()
+            description = item.findtext("description") or ""
+            snippet = html.unescape(re.sub(r"<[^>]*>", " ", description))
+            snippet = re.sub(r"\s+", " ", snippet).strip()
+            if title and url:
+                results.append({"title": title, "url": url, "snippet": snippet})
+            if len(results) >= max_results:
+                break
+        return results
 
+    @staticmethod
+    def _duckduckgo(query: str, max_results: int, safe_search: bool) -> list[dict[str, str]]:
         with httpx.Client(timeout=12, follow_redirects=True) as client:
             response = client.get(
                 "https://html.duckduckgo.com/html/",
                 params={"q": query, "kp": "1" if safe_search else "-2"},
+                headers={"User-Agent": "ModelBot/1.0 (+https://github.com/)"},
             )
             response.raise_for_status()
-        anchors = re.findall(
-            r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
-            response.text,
-            re.IGNORECASE | re.DOTALL,
-        )
-        snippets = re.findall(r'<a[^>]+class="result__snippet"[^>]*>(.*?)</a>', response.text, re.IGNORECASE | re.DOTALL)
-        clean = lambda text: re.sub(r"<[^>]+>", "", text).replace("&amp;", "&").strip()
-        return [
-            {"title": clean(title), "url": url, "snippet": clean(snippets[index]) if index < len(snippets) else ""}
-            for index, (url, title) in enumerate(anchors[:max_results])
-        ]
+        parser = _DuckDuckGoHTMLParser(max_results)
+        parser.feed(response.text)
+        return parser.results[:max_results]
+
+    @staticmethod
+    async def _wikipedia(query: str, max_results: int) -> list[dict[str, str]]:
+        language = str(SearchAdapter._language_from_query(query))
+        endpoint = f"https://{language}.wikipedia.org/w/api.php"
+        async with httpx.AsyncClient(
+            timeout=12,
+            headers={"User-Agent": "ModelBot/1.0 (verified web research)"},
+        ) as client:
+            response = await client.get(
+                endpoint,
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query,
+                    "srlimit": max_results,
+                    "format": "json",
+                    "utf8": 1,
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+        rows = payload.get("query", {}).get("search", [])
+        results = []
+        for row in rows[:max_results]:
+            title = str(row.get("title", "")).strip()
+            if not title:
+                continue
+            snippet = re.sub(r"<[^>]*>", "", str(row.get("snippet", "")))
+            results.append({
+                "title": title,
+                "url": f"https://{language}.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='()_')}",
+                "snippet": html.unescape(snippet),
+            })
+        return results
+
+    @staticmethod
+    def _language_from_query(query: str) -> str:
+        language = "ru" if re.search(r"[А-Яа-яЁё]", query) else "en"
+        return language
 
     def _filter_domains(self, rows: list[dict[str, str]]) -> list[dict[str, str]]:
         allowed = {str(x).lower() for x in self.config.get("allowed_domains", [])}
         blocked = {str(x).lower() for x in self.config.get("blocked_domains", [])}
         output = []
         for row in rows:
-            domain = (urlparse(row["url"]).hostname or "").lower()
+            url = str(row.get("url", ""))
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                continue
+            domain = (parsed.hostname or "").lower()
             if allowed and not any(domain == item or domain.endswith("." + item) for item in allowed):
                 continue
             if any(domain == item or domain.endswith("." + item) for item in blocked):
                 continue
             output.append(row)
         return output
+
+
+class _DuckDuckGoHTMLParser(HTMLParser):
+    def __init__(self, limit: int) -> None:
+        super().__init__(convert_charrefs=True)
+        self.limit = limit
+        self.results: list[dict[str, str]] = []
+        self._current: dict[str, str] | None = None
+        self._capture: str | None = None
+        self._capture_parts: list[str] = []
+
+    def close(self) -> None:
+        super().close()
+        self._finish()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
+        if tag == "a" and "result__a" in classes:
+            if self._current:
+                self._finish()
+            url = str(attributes.get("href") or "")
+            if url.startswith("//"):
+                url = "https:" + url
+            parsed = urlsplit(url)
+            if parsed.hostname and parsed.hostname.endswith("duckduckgo.com"):
+                target = parse_qs(parsed.query).get("uddg", [])
+                if target:
+                    url = target[0]
+            self._current = {"url": url, "title": "", "snippet": ""}
+            self._capture = "title"
+            self._capture_parts = []
+        elif tag == "a" and "result__snippet" in classes and self._current:
+            self._capture = "snippet"
+            self._capture_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._capture:
+            self._capture_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._capture and self._current:
+            self._current[self._capture] = "".join(self._capture_parts).strip()
+            self._capture = None
+            self._capture_parts = []
+            if self._current.get("title") and len(self.results) + 1 >= self.limit:
+                self._finish()
+
+    def _finish(self) -> None:
+        if self._current and self._current.get("url") and self._current.get("title"):
+            self.results.append(self._current)
+        self._current = None
+        self._capture = None
+        self._capture_parts = []

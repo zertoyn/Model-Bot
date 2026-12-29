@@ -6,11 +6,11 @@ from pathlib import Path
 
 from app.config import Settings
 from app.db import connect, migrate
-from app.acl.engine import ACLEngine
+from app.acl.engine import ACLEngine, role_for_status
 
 
 def import_members(group_chat_id: int, csv_path: Path, database_path: Path) -> int:
-    required = {"user_id", "username", "full_name", "role", "status"}
+    required = {"user_id", "username", "full_name", "status"}
     with csv_path.open("r", encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
         if reader.fieldnames is None or not required.issubset(reader.fieldnames):
@@ -24,18 +24,12 @@ def import_members(group_chat_id: int, csv_path: Path, database_path: Path) -> i
                     user_id = int(row["user_id"])
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f"Invalid user_id on CSV line {line_number}") from exc
-                role = row["role"].strip()
                 status = row["status"].strip()
-                if role not in {"member", "admin", "creator"}:
-                    raise ValueError(f"Invalid role on CSV line {line_number}")
                 if status not in {"member", "administrator", "creator", "restricted", "left", "kicked"}:
                     raise ValueError(f"Invalid status on CSV line {line_number}")
-                expected_role = (
-                    "creator" if status == "creator"
-                    else "admin" if status == "administrator"
-                    else "member"
-                )
-                if role != expected_role:
+                role = role_for_status(db, status)
+                supplied_role = (row.get("role") or "").strip()
+                if supplied_role and supplied_role != role:
                     raise ValueError(f"Role and status do not match on CSV line {line_number}")
                 acl.cache_member(
                     group_chat_id,
